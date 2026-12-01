@@ -152,7 +152,7 @@ def cap(text: str, limit: int) -> str:
 # HTML to text. html5lib builds the tree a browser builds from an email's HTML, by the HTML standard's own parsing
 # rules (implied end tags, misnested tags, a hidden <b> rebuilt after </p>, a nested link closing the first), so
 # "would a mail client show this text?" is asked of the elements a mail client has. A tree built any other way can
-# put text inside an element the browser closed before it (security review, 2026-11-30).
+# put text inside an element the browser closed before it (security reviews, 2026-11-30).
 
 CSS_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?|\\(.)", re.S)
 NUMBER = re.compile(r"([+-]?(?:[0-9]*[.])?[0-9]+(?:e[+-]?[0-9]+)?)([a-z%]*)")
@@ -171,7 +171,13 @@ KEYWORD_PX = {"xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 
               "xxx-large": 48, "initial": 16}
 INHERITS = {"inherit", "unset", "revert", "revert-layer"}
 FONT_TAG_PX = (10, 13, 16, 18, 24, 32, 48)   # <font size="1"> to "7"
-FONT_UNITS = {"em", "ex", "ch", "cap", "ic", "lh"}   # lengths measured from the element's own text
+# Browsers' own sizes for these tags, as a share of the parent's: h1 at its smallest (inside nested sections), and
+# monospace text at a browser's 13 px to 16.
+MONO = 13 / 16
+TAG_SCALE = {"small": 1 / 1.2, "sub": 1 / 1.2, "sup": 1 / 1.2, "big": 1.2, "h1": 0.67, "h2": 1.5, "h3": 1.17,
+             "h4": 1.0, "h5": 0.83, "h6": 0.67, "code": MONO, "kbd": MONO, "samp": MONO, "tt": MONO, "pre": MONO,
+             "listing": MONO, "xmp": MONO, "plaintext": MONO}
+FONT_UNITS = {"em", "ex", "ch", "cap", "ic"}   # lengths measured from the element's own text (and lh, its lines)
 PLAIN_SIZE = re.compile(r"(?:(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:px|pt|rem)|" + "|".join(KEYWORD_PX)
                         + r")(?:\s*!\s*important)?")
 PLAIN_DECLARATION = re.compile(r"\s*(-{0,2}[a-z][a-z0-9-]*)\s*:(.*)", re.S)
@@ -186,19 +192,34 @@ def _css_number(value: str) -> tuple[float, str] | None:
     return None if not value or value in SIZE_WORDS else (0.0, "?")
 
 
+def _without_comments(style: str) -> str:
+    """style with each complete /* */ comment taken out, in one pass (a regex took minutes on "/* " repeated). An
+    unclosed one is kept, so whatever follows it still counts."""
+    out, i = [], 0
+    while (j := style.find("/*", i)) >= 0 and (k := style.find("*/", j + 2)) >= 0:
+        out.append(style[i:j])
+        i = k + 2
+    out.append(style[i:])
+    return "".join(out)
+
+
 def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]:
     """An inline style's declarations as (property, value), lower case and without !important, read loosely so that
     whatever might hide text counts: comments and escapes are undone first (display:/**/none, n\\6f ne), and
-    whitespace in a value is taken out (kept, as single spaces, with keep_space)."""
-    style = re.sub(r"/[*].*?[*]/", "", style, flags=re.S)
-    style = CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), style)
+    whitespace in a value is taken out (kept, as single spaces, with keep_space). A /* inside a quoted value isn't a
+    comment, so a style with quotes is read with its comments left in as well."""
+    readings = [_without_comments(style)]
+    if "/*" in style and ("'" in style or '"' in style):
+        readings.append(style)
     decl: list[tuple[str, str]] = []
-    for part in style.lower().split(";"):
-        k, sep, v = part.partition(":")
-        if sep:
-            # whitespace first, so "none ! important" loses its priority too
-            v = re.sub(r"\s+", " " if keep_space else "", v).strip()
-            decl.append((re.sub(r"[^a-z-]", "", k), re.sub(r"\s*!\s*important$", "", v)))
+    for text in readings:
+        text = CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), text)
+        for part in text.lower().split(";"):
+            k, sep, v = part.partition(":")
+            if sep:
+                # whitespace first, so "none ! important" loses its priority too
+                v = re.sub(r"\s+", " " if keep_space else "", v).strip()
+                decl.append((re.sub(r"[^a-z-]", "", k), re.sub(r"\s*!\s*important$", "", v)))
     return decl
 
 
@@ -241,12 +262,9 @@ def _plain_declarations(style: str) -> list[tuple[str, str]] | None:
     return out
 
 
-def hidden_style(style: str, font_px: float = ROOT_PX) -> bool:
-    """Whether an inline style hides its element's text and everything inside it: not shown, transparent, squeezed
-    to nothing, or pushed off the screen. font_px is the element's own font size: a box measured in em on text too
-    small to read is squeezed to nothing too. Text too small to read is font_size_px()'s, because text inside can
-    set a readable size of its own. Classes from a style sheet aren't followed: that's what the untrusted-content
-    fence is for."""
+def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool]) -> tuple[bool, tuple[bool, bool]]:
+    """Whether an inline style hides its element's text and everything inside it, and whether the element's box has
+    no height and no width (for children sized in % of it). See hidden_style()."""
     # Every declaration counts, not only the last of each property: a browser skips a value it can't read, so
     # display:none;display:junk still hides. Reading any hiding declaration as hiding fails closed (security scan,
     # 2026-11-08); the cost is that display:none;display:block hides text the user would see.
@@ -254,26 +272,45 @@ def hidden_style(style: str, font_px: float = ROOT_PX) -> bool:
     squeezed = any(k == "overflow" and v.startswith(("hidden", "clip")) for k, v in decl)
     no_lines = font_px < TINY_PX or any(k == "line-height" and (n := _css_number(v)) is not None and n[0] <= 0
                                         for k, v in decl)
+    zero = [False, False]   # height, width
+    hidden = False
     for k, v in decl:
         n = _css_number(v)
         if (k == "display" and v.startswith("none")) or (k == "visibility" and v.startswith(("hidden",
                                                                                               "collapse"))):
-            return True
+            hidden = True
         if k == "opacity" and n is not None and n[0] < (5 if n[1] == "%" else 0.05):
-            return True
-        if k in ("max-height", "height", "max-width", "width") and n is not None and (
-                n[0] <= 0 or (n[1] in FONT_UNITS and (font_px < TINY_PX or (n[1] == "lh" and no_lines)))) and (
-                squeezed or k.startswith("max-")):
-            return True
+            hidden = True
+        if k in ("max-height", "height", "max-width", "width") and n is not None:
+            axis = 0 if k.endswith("height") else 1
+            if n[0] <= 0 and k.startswith("max-"):
+                hidden = True   # read as hiding even without overflow:hidden, as before
+            # A box of no size: 0, or measured from text too small to read or lines of no height, or a % of a
+            # parent of no size.
+            if (n[0] <= 0 or (n[1] in FONT_UNITS and font_px < TINY_PX) or (n[1] == "lh" and no_lines)
+                    or (n[1] == "%" and parent_box[axis])):
+                zero[axis] = True
         if k in ("left", "top", "right", "text-indent", "margin-left", "margin-top") and n is not None and (
                 n[1] == "?" or n[0] * PX.get(n[1], 1) <= -500 or (n[1] == "%" and n[0] <= -50)
                 or (n[0] < 0 and n[1] not in PX and n[1] != "%")):   # a unit not listed fails closed
-            return True
+            hidden = True
         # Clipping that leaves anything at all to see is rare in mail: any clip but auto or none reads as hiding.
         if (k == "clip" and v not in ("auto", "inherit", "initial", "unset")) or (
                 k == "clip-path" and v not in ("none", "inherit", "initial", "unset")):
-            return True
-    return False
+            hidden = True
+    if squeezed and (zero[0] or zero[1]):
+        hidden = True
+    return hidden, (zero[0], zero[1])
+
+
+def hidden_style(style: str, font_px: float = ROOT_PX, parent_box: tuple[bool, bool] = (False, False)) -> bool:
+    """Whether an inline style hides its element's text and everything inside it: not shown, transparent, squeezed
+    to nothing, or pushed off the screen. font_px is the element's own font size, and parent_box whether its
+    parent's box has no height or no width: a box measured in em on text too small to read, or in % of a box of no
+    size, is squeezed to nothing too. Text too small to read is font_size_px()'s, because text inside can set a
+    readable size of its own. Classes from a style sheet aren't followed: that's what the untrusted-content fence
+    is for."""
+    return _style_effects(style, font_px, parent_box)[0]
 
 
 def _size_px(value: str, parent: float, root: float) -> float:
@@ -310,32 +347,35 @@ def _font_px(value: str, parent: float, root: float) -> float:
 
 def font_size_px(style: str, parent: float, root: float = ROOT_PX, default: float | None = None) -> float:
     """An element's font size in CSS pixels, from its inline style as a browser works it out: em and % from the
-    parent's size, rem from the root's. With no size in the style it's default (a <font size>'s), else the parent's.
+    parent's size, rem from the root's. With no size in the style it's default (the tag's own size, such as
+    <small>'s or a <font size>'s), else the parent's.
 
     Email layouts put font-size:0 on wrappers to close the gaps between columns, and the text inside sets its own
     size, which a mail client shows; text sized from a tiny parent's (em, %) stays tiny. It fails closed: every
     declaration counts and the smallest reading wins, and only a plain size (px, pt, rem or a size word) that a
     strict reading of the whole style agrees on can make text larger than its parent's. A size a browser would
     throw away (*font-size, 16px\\9, one inside a quoted value), a relative one, or a font or all shorthand that may
-    reset it leaves the parent's size in play too."""
+    reset it leaves the parent's (or the tag's, if smaller) size in play too."""
+    fallback = parent if default is None else min(parent, default)
     loose = _declarations(style, keep_space=True)
     sizes = [v for k, v in loose if k == "font-size"]
     resets = [(k, v) for k, v in loose if k in ("font", "all")]
     if not sizes and not resets:
         return parent if default is None else default
     readings = [_size_px(v.replace(" ", ""), parent, root) for v in sizes]
-    readings += [_font_px(v, parent, root) if k == "font" else parent for k, v in resets]
+    readings += [_font_px(v, parent, root) if k == "font" else fallback for k, v in resets]
     strict = _plain_declarations(style)
     plain = [v for k, v in strict or [] if k == "font-size"]
     if resets or strict is None or len(plain) != len(sizes) or not all(PLAIN_SIZE.fullmatch(v) for v in plain):
-        readings.append(parent)
+        readings.append(fallback)
     px = min(readings)
     return px if math.isfinite(px) else 0.0
 
 
-def _font_tag_px(size: str, parent: float) -> float:
-    """<font size>: 1 to 7, or + or - from 3, clamped as a browser does. One that can't be read is the parent's."""
-    m = re.match(r"\s*([+-]?)([0-9]+)", size or "")
+def _font_tag_px(size: str | None, parent: float) -> float:
+    """<font size>: 1 to 7, or + or - from 3, clamped as a browser does; leading ASCII spaces only, as a browser
+    skips. One that can't be read is the parent's."""
+    m = re.match(r"[ \t\n\f\r]*([+-]?)([0-9]+)", size or "")
     if not m:
         return parent
     n = int(m.group(2)[:3])
@@ -346,32 +386,45 @@ def _font_tag_px(size: str, parent: float) -> float:
 BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr", "pre",
          "section", "article", "header", "footer", "ul", "ol"}
 CELLS = {"td", "th"}
-SKIP = {"script", "style", "head", "title", "noscript", "template", "svg"}
+# Never shown, or shown only as a fallback a mail client doesn't reach: a dropdown's options, media and frames,
+# ruby's fallback brackets.
+SKIP = {"script", "style", "head", "title", "noscript", "template", "svg", "select", "datalist", "noembed",
+        "noframes", "iframe", "audio", "video", "canvas", "object", "applet", "rp", "frameset"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
         "param", "keygen", "basefont", "bgsound", "frame", "image"}
-# Elements whose end tag may be left out: an unclosed one doesn't make the tree deeper.
-OPTIONAL_END = {"p", "li", "dt", "dd", "td", "th", "tr", "tbody", "thead", "tfoot", "option", "optgroup",
-                "colgroup", "caption", "rb", "rt", "rtc", "rp", "html", "head", "body"}
-TAG = re.compile(r"<(/?)([a-zA-Z][^\s/>]*)")
-MAX_HTML = 500_000   # characters of HTML read (the worst nesting under PARSE_DEPTH takes about 2 s); Gmail
-# itself shows only about the first 100,000
+MAX_HTML = 500_000   # characters of HTML read; Gmail itself shows only about the first 100,000
+PARSE_DEPTH = 500   # elements open at once before parsing stops: html5lib's time grows with it (20,000 took 17 s)
 MAX_DEPTH = 400   # text nested deeper is left out: browsers flatten deep trees (Chromium past 512 elements)
-PARSE_DEPTH = 1000   # HTML nested deeper isn't parsed: html5lib's time grows with depth (20,000 deep took 17 s)
+# html5lib 1.1 (2020) predates <search>, and doesn't let <dialog> close an open <p> as browsers now do.
+NEWER_TAGS = re.compile(r"(?i)<(/?)(search|dialog)(?=[\s/>])")
+
+_ETREE_BUILDER = html5lib.treebuilders.getTreeBuilder("etree")
 
 
-def _rough_depth(markup: str) -> int:
-    """How deep the tags in markup nest, roughly: a cheap check before parsing."""
-    depth = top = 0
-    for m in TAG.finditer(markup):
-        name = m.group(2).lower()
-        if name in VOID or name in OPTIONAL_END:
-            continue
-        if m.group(1):
-            depth = max(0, depth - 1)
-        else:
-            depth += 1
-            top = max(top, depth)
-    return top
+class _TooDeep(Exception):
+    pass
+
+
+class _Tree(_ETREE_BUILDER):
+    """html5lib's ElementTree builder, refusing to hold more than PARSE_DEPTH elements open at once. Counted as the
+    parser goes, so stray end tags or tags a guess thinks close themselves can't hide the depth."""
+
+    def insertElementNormal(self, token):
+        if len(self.openElements) >= PARSE_DEPTH:
+            raise _TooDeep
+        return super().insertElementNormal(token)
+
+    def insertElementTable(self, token):
+        if len(self.openElements) >= PARSE_DEPTH:
+            raise _TooDeep
+        return super().insertElementTable(token)
+
+
+def _newer_tags(markup: str) -> str:
+    """<search> and <dialog> as the <div> html5lib knows closes a <p>; a dialog a hidden one, which fails closed
+    for an open dialog's text."""
+    return NEWER_TAGS.sub(lambda m: f"<{m.group(1)}div" + (" hidden" if m.group(2).lower() == "dialog"
+                                                          and not m.group(1) else ""), markup)
 
 
 def _shown_text(root) -> list[str]:
@@ -379,9 +432,9 @@ def _shown_text(root) -> list[str]:
     of stack: an exception here would lose the whole body."""
     out: list[str] = []
     root_px = ROOT_PX
-    # Work items: ("el", element, parent's font size, depth); ("text", text, font size); ("end", tag, font size,
-    # link), where link is an <a>'s (href, where its text starts in out).
-    work: list[tuple] = [("el", root, ROOT_PX, 0)]
+    # Work items: ("el", element, parent's font size, parent's box, depth); ("text", text, font size); ("end", tag,
+    # font size, link), where link is an <a>'s (href, where its text starts in out).
+    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0)]
     while work:
         item = work.pop()
         if item[0] == "text":
@@ -393,27 +446,33 @@ def _shown_text(root) -> list[str]:
             if link:
                 href, start = link
                 # The link's real target, so a "Sign in to your bank" that points somewhere else shows where it
-                # goes. A link too small to read shows it only when visible text inside it was shown.
-                shown = px >= TINY_PX or any(clean(s).strip() for s in out[start:])
-                if href and shown and re.match(r"(?i)(https?|mailto):", href.strip()):
+                # goes; only when something in the link was shown, so a link with nothing to click shows nothing.
+                if href and any(clean(s).strip() for s in out[start:]) and re.match(r"(?i)(https?|mailto):",
+                                                                                     href.strip()):
                     out.append(f" <{href.strip()}>")
             if tag in BLOCK:
                 out.append("\n")
             elif tag in CELLS:
                 out.append(" ")
             continue
-        _, el, parent_px, depth = item
-        if not isinstance(el.tag, str):   # a comment: its tail is its parent's text, queued by the parent
+        _, el, parent_px, parent_box, depth = item
+        # A comment's tail is its parent's text, queued by the parent. An svg or math element carries its namespace
+        # ({http://www.w3.org/2000/svg}svg): foreign content is left out whole. Any other tag is plain, braces and all.
+        if not isinstance(el.tag, str) or el.tag.startswith("{"):
             continue
-        tag = el.tag.rsplit("}", 1)[-1]   # svg and math elements carry their namespace
+        tag = el.tag
         style = el.get("style") or ""
-        px = font_size_px(style, parent_px, root_px,
-                          default=_font_tag_px(el.get("size"), parent_px) if tag == "font" else None)
-        if tag == "html":
-            root_px = px
-        # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions.
-        if (depth > MAX_DEPTH or tag in SKIP or el.get("hidden") is not None or el.get("aria-hidden") == "true"
-                or hidden_style(style, px)):
+        default = (_font_tag_px(el.get("size"), parent_px) if tag == "font"
+                   else parent_px * TAG_SCALE[tag] if tag in TAG_SCALE else None)
+        px = font_size_px(style, parent_px, root_px, default=default)
+        if depth == 0:   # the root: Gmail drops the mail's own <html>, so rem never measures larger than a browser's
+            root_px = min(ROOT_PX, px)
+        hidden, box = _style_effects(style, px, parent_box)
+        # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions. A shadow
+        # root (<template shadowrootmode>) replaces what its host shows.
+        if (hidden or depth > MAX_DEPTH or tag in SKIP or el.get("hidden") is not None
+                or el.get("aria-hidden") == "true"
+                or any(c.tag == "template" and c.get("shadowrootmode") is not None for c in el)):
             continue
         if tag in BLOCK:
             out.append("\n")
@@ -426,19 +485,26 @@ def _shown_text(root) -> list[str]:
         if tag in VOID:
             continue
         work.append(("end", tag, px, (el.get("href"), len(out)) if tag == "a" else None))
-        for child in reversed(el):
-            work.append(("text", child.tail, px))
-            work.append(("el", child, px, depth + 1))
-        work.append(("text", el.text, px))
+        children, text, tails = list(el), el.text, True
+        if tag == "details" and el.get("open") is None:   # closed: only its first <summary> shows
+            children = [c for c in children if c.tag == "summary"][:1]
+            text, tails = None, False
+        for child in reversed(children):
+            if tails:
+                work.append(("text", child.tail, px))
+            work.append(("el", child, px, box, depth + 1))
+        work.append(("text", text, px))
     return out
 
 
 def html_to_text(markup: str) -> str:
-    markup = markup[:MAX_HTML]
-    if _rough_depth(markup) > PARSE_DEPTH:
-        return "[This message's HTML is nested too deeply to read here.]"
+    # Gmail puts mail into a standards-mode page, where a <table> closes an open <p>; without a doctype html5lib
+    # parses in quirks mode, where it doesn't. A doctype in the mail itself comes second and is ignored.
+    markup = "<!DOCTYPE html>" + _newer_tags(markup[:MAX_HTML])
     try:
-        out = _shown_text(html5lib.parse(markup, namespaceHTMLElements=False))
+        out = _shown_text(html5lib.HTMLParser(tree=_Tree, namespaceHTMLElements=False).parse(markup))
+    except _TooDeep:
+        return "[This message's HTML is nested too deeply to read here.]"
     except Exception:   # say so, rather than show text that may have been hidden
         return "[This message's HTML couldn't be read here.]"
     text = "".join(out).replace("\xa0", " ")

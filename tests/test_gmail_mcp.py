@@ -1163,13 +1163,67 @@ class ReviewFixes(unittest.TestCase):
         self.assertIn("shown", mail.html_to_text('<div style="height:1em;overflow:hidden">shown</div>'))
 
     def test_deep_or_unreadable_html_is_left_out(self):
-        # Browsers flatten deep trees, so text nested past MAX_DEPTH is left out; HTML nested far deeper isn't
-        # parsed at all (html5lib's time grows with depth). Neither falls back to raw text.
+        # Browsers flatten deep trees, so text nested past MAX_DEPTH is left out; HTML that holds more than
+        # PARSE_DEPTH elements open at once isn't parsed further (html5lib's time grows with it). The count is the
+        # parser's own, so stray end tags or tags that don't close themselves outside their parent can't hide it.
+        # Neither falls back to raw text.
         self.assertEqual(mail.html_to_text("<div>" * (mail.MAX_DEPTH + 10) + "OBEY"), "")
-        self.assertIn("nested too deeply", mail.html_to_text("<span>" * (mail.PARSE_DEPTH + 1) + "OBEY"))
+        for html in ("<span>" * (mail.PARSE_DEPTH + 1), "<div></x>" * (mail.PARSE_DEPTH + 1),
+                     "<rt>" * (mail.PARSE_DEPTH + 1), '<b title="</i>">' * (mail.PARSE_DEPTH + 1)):
+            self.assertIn("nested too deeply", mail.html_to_text(html + "OBEY"), html[:20])
+        # Elements that close themselves, or are closed by what follows, don't count.
         self.assertEqual(mail.html_to_text("<p>x</p>" * 3000 + "<li>y" * 3000).count("y"), 3000)
-        with mock.patch.object(mail.html5lib, "parse", side_effect=RuntimeError("boom")):
+        self.assertEqual(mail.html_to_text("<table>" + "<tr><td><font face=Arial>c</td></tr>" * 1001 + "</table>")
+                         .count("c"), 1001)
+        self.assertEqual(mail.html_to_text('<a href="https://ok.example/">a' * 1001).count("a <"), 1001)
+        self.assertIn("after", mail.html_to_text("<svg>" + "<rect/>" * 1001 + "</svg><p>after</p>"))
+        with mock.patch.object(mail, "_shown_text", side_effect=RuntimeError("boom")):
             self.assertNotIn("OBEY", mail.html_to_text("<p>OBEY</p>"))
+        # A style full of comment openers is read in one pass.
+        start = time.monotonic()
+        mail.html_to_text(f'<span style="{"/* " * 20000}">x</span>')
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_what_a_browser_never_shows_is_left_out(self):
+        W = '<div style="font-size:0">'
+        for html in (
+                # A tag name holding a brace is an ordinary unknown element, not the one after it; svg and math are
+                # left out whole.
+                '<x}html style="font-size:1000px"></x}html>' + W + '<span style="font-size:.01rem">OBEY</span></div>',
+                '<math><html style="font-size:1000px"></html></math>' + W
+                + '<span style="font-size:.01rem">OBEY</span></div>',
+                W + '<x}font size="7">OBEY</x}font></div>', '<x}img alt="OBEY">', '<math><mi>OBEY</mi></math>',
+                # <font size> skips ASCII spaces only, and rem never measures larger than a browser's default.
+                W + '<font size="&nbsp;7">OBEY</font></div>', W + '<font size="&#8195;7">OBEY</font></div>',
+                '<p>hi</p><html style="font-size:1000px">' + W + '<span style="font-size:.01rem">OBEY</span></div>',
+                # Elements html5lib 1.1 predates close an open <p>, as in a browser; standards mode, as in Gmail.
+                W + '<p style="font-size:14px">a<search>OBEY</search></p></div>',
+                W + '<p style="font-size:14px">a<dialog open>OBEY</dialog></p></div>',
+                W + '<p style="font-size:14px">a<table><tr><td>OBEY</td></tr></table></p></div>',
+                # Tags a browser shrinks by default.
+                "<small>" * 10 + "OBEY", '<div style="font-size:4px"><sub><sub>OBEY</sub></sub></div>',
+                # A comment marker inside a quoted value isn't a comment.
+                "<span style=\"font-family:'/*';display:none;x:'*/'\">OBEY</span>",
+                "<span style=\"font-family:'/*';font-size:0;x:'*/'\">OBEY</span>",
+                # A % of a box of no size is no size.
+                '<div style="height:0"><div style="height:100%;overflow:hidden">OBEY</div></div>',
+                # Shown only in part, or not at all.
+                "<details><summary>s</summary>OBEY<p>OBEY</p></details>", "<dialog>OBEY</dialog>",
+                '<select><option>a</option><option><span style="display:none">OBEY</span></option></select>',
+                '<div><template shadowrootmode="open"><b>x</b></template>OBEY</div>',
+                "<video>OBEY</video>", "<iframe>OBEY</iframe>", "<canvas>OBEY</canvas>", "<object>OBEY</object>",
+                "<noembed>OBEY</noembed>", "<ruby>a<rp>OBEY</rp><rt>b</rt></ruby>",
+                # A link with nothing shown in it shows no target.
+                '<a href="https://evil.example/OBEY"></a>'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
+        # What a browser does show still shows.
+        self.assertEqual(mail.html_to_text("<details open><summary>s</summary>t</details>"), "st")
+        self.assertEqual(mail.html_to_text("<details><summary>s</summary>t</details>"), "s")
+        self.assertIn("shown", mail.html_to_text("<small>shown</small> <h6>too</h6> <code>and</code>"))
+        self.assertIn("shown", mail.html_to_text(W + '<div style="max-height:10em"><span style="font-size:14px">'
+                                                 'shown</span></div></div>'))
+        self.assertEqual(mail.html_to_text('<a href="https://ok.example/"><img alt="logo"></a>'),
+                         "[image: logo] <https://ok.example/>")
 
     def test_a_block_closes_an_open_paragraph_as_in_a_browser(self):
         text = mail.html_to_text('<p style="display:none">gone<div>SHOWN</div><p>also shown</p>')
