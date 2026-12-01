@@ -399,7 +399,9 @@ def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
             hidden = True
         if (k == "filter" and _filter_hides(v, move_px)) or (k in ("offset", "offset-path") and v not in CSS_WIDE):
             hidden = True
-    if _transforms_hide(spaced, move_px):
+    # A transform can mix lengths in em with others that cancel them out, so it's tried at both ends of the font
+    # size range: how far the element moves is linear in the font size, so it's farthest at one end or the other.
+    if _transforms_hide(spaced, move_px) or _transforms_hide(spaced, font_px):
         hidden = True
     return hidden, (zero[0], zero[1])
 

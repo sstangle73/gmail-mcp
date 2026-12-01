@@ -1355,6 +1355,13 @@ class ReviewFixes(unittest.TestCase):
                      '<div style="font-size:100px"><div style="font-size:50%;font-size:1em;translate:-6em">'
                      '<span style="font-size:14px">OBEY</span></div></div>'):
             self.assertNotIn("OBEY", mail.html_to_text(html), html)
+        # A move in em that cancels one in px is tried at both ends of the size range.
+        for style in ("font-size:0;font-size:100px;transform:translateX(-600px) translateX(10em)",
+                      "font-size:0;font-size:100px;translate:-600px;transform:translateX(10em)",
+                      "font-size:0;font-size:100px;transform:rotate(180deg);transform-origin:-300px 0;"
+                      "translate:5em"):
+            self.assertNotIn("OBEY", mail.html_to_text(f'<div style="{style}"><span style="font-size:14px">OBEY'
+                                                       '</span></div>'), style)
         self.assertIn("shown", mail.html_to_text('<div style="font-size:100px"><p style="font-size:14px;margin-left:'
                                                  '-10em">shown</p></div>'))
 
