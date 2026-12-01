@@ -1320,13 +1320,20 @@ class ReviewFixes(unittest.TestCase):
                       "-webkit-mask-image:linear-gradient(transparent,transparent)", "content-visibility:hidden",
                       "font-size:14px;line-height:0;overflow:hidden", "letter-spacing:-1em", "word-spacing:-9999px",
                       "-webkit-text-security:disc", "font-size-adjust:0.01", "height:0;overflow-y:hidden",
-                      "height:0;overflow:auto", "contain:strict", "height:1px;contain:paint"):
+                      "height:0;overflow:auto", "contain:strict", "height:1px;contain:paint",
+                      # Steps that each stay on the screen but add up, numbers too large to work with, a blow-up, a
+                      # scale about a far corner, and spacing in a unit not worked out here.
+                      "transform:translateX(400px) translateX(400px)", "translate:400px;transform:translateX(400px)",
+                      "transform:scale(10) translateX(100px)", "transform:scale(1e999)",
+                      "transform:matrix(1e999,0,0,1e999,0,0)", "transform:scale(20)",
+                      "transform:scale(5);transform-origin:200% 200%", "letter-spacing:-1lh", "letter-spacing:-1ch"):
             self.assertNotIn("OBEY", mail.html_to_text(f'<div style="{style}">OBEY</div>'), style)
         for style in ("transform:rotate(45deg)", "transform:translate(10px,5px)", "transform:translateZ(0)",
                       "transform:translate3d(0,0,0)", "transform:matrix(1,0,0,1,10,10)", "transform:skewX(10deg)",
                       "rotate:45deg", "rotate:z 45deg", "translate:10px 5px", "margin:0 auto", "margin:-1px 0 0",
                       "padding:20px;overflow:hidden", "text-indent:2em", "filter:grayscale(100%)",
-                      "transform:rotate(-90deg);transform-origin:100% 0", "letter-spacing:-0.5px", "line-height:0",
+                      "transform:rotate(10deg);transform-origin:0 0", "letter-spacing:-0.5px", "line-height:0",
+                      "transform:scale(1.2);transform-origin:top left", "letter-spacing:-0.5ch",
                       "overflow:hidden;border-radius:8px", "overflow-wrap:anywhere", "overflow-anchor:none",
                       "height:20px;overflow:hidden"):
             self.assertIn("shown", mail.html_to_text(f'<div style="{style}">shown</div>'), style)
@@ -1340,6 +1347,8 @@ class ReviewFixes(unittest.TestCase):
                      '<table style="height:1px;overflow:hidden"><tr><td>shown</td></tr></table>'):
             self.assertIn("shown", mail.html_to_text(html), html)
         for html in ('<table><tr><td style="display:block;height:0;overflow:hidden">OBEY</td></tr></table>',
+                     '<table><tr><td style="float:left;height:0;overflow:hidden">OBEY</td></tr></table>',
+                     '<table><tr><td style="position:absolute;height:0;overflow:hidden">OBEY</td></tr></table>',
                      '<table style="table-layout:fixed"><tr><td style="width:1px;overflow:hidden;white-space:nowrap">'
                      'OBEY</td></tr></table>',
                      '<table><tr><td style="max-height:0;overflow:hidden">OBEY</td></tr></table>'):

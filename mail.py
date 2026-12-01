@@ -177,6 +177,8 @@ INHERITS = {"inherit", "unset", "revert", "revert-layer"}
 CSS_WIDE = {"none", "inherit", "initial", "unset", "revert", "revert-layer"}
 VENDOR = re.compile(r"-(?:webkit|moz|ms|o)-")   # Blink reads -webkit-transform as transform, and so on
 FAR_PX = 500   # moved this far, in CSS pixels, an element is off the screen
+BOX_PX = 600   # an element's own box, for a % in a transform: as wide as a mail, so a guess errs towards moving it
+IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 ANGLE_DEG = {"deg": 1.0, "grad": 0.9, "rad": 180 / math.pi, "turn": 360.0}
 # A CSS function call: from the start of its name only, so a long run of letters is scanned once, not once per
 # letter (a regex took minutes on transform:aaaa…; review, 2026-11-30).
@@ -215,7 +217,8 @@ def _css_number(value: str) -> tuple[float, str] | None:
     is read as hiding: it can't be worked out here, so it fails closed."""
     m = NUMBER.fullmatch(value)
     if m:
-        return float(m.group(1)), m.group(2)
+        x = float(m.group(1))
+        return (x, m.group(2)) if math.isfinite(x) and abs(x) <= 1e9 else (0.0, "?")
     return None if not value or value in SIZE_WORDS else (0.0, "?")
 
 
@@ -366,7 +369,8 @@ def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
         if k == "font-size-adjust" and (m := NUMBER.search(v)) and float(m.group(1)) < 0.2:
             hidden = True
         if k in ("letter-spacing", "word-spacing") and n is not None and (
-                n[1] == "?" or (_length_px(n, font_px) or 0) <= -font_px * (0.4 if k == "letter-spacing" else 1)):
+                n[1] == "?" or ((gap := _length_px(n, font_px)) is None and n[0] < 0)
+                or (gap is not None and gap <= -font_px * (0.4 if k == "letter-spacing" else 1))):
             hidden = True   # glyphs or words piled onto each other
         # Clipping that leaves anything at all to see is rare in mail: any clip but auto or none reads as hiding.
         if (k == "clip" and v not in ("auto", "inherit", "initial", "unset")) or (
@@ -386,15 +390,9 @@ def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
             hidden = True
         if squeezed and (k == "padding" or k.startswith("padding-")) and any(_far(t) for t in tokens):
             hidden = True
-        if ((k == "scale" and _scale_hides(v)) or (k == "transform" and _transform_hides(v))
-                or (k == "translate" and v not in CSS_WIDE and (len(tokens) > 3 or any(
-                    _shift_hides(t, z=i == 2) for i, t in enumerate(tokens))))
-                or (k == "rotate" and _rotate_hides(v)) or (k == "filter" and _filter_hides(v))
-                or (k in ("offset", "offset-path") and v not in CSS_WIDE)):
+        if (k == "filter" and _filter_hides(v)) or (k in ("offset", "offset-path") and v not in CSS_WIDE):
             hidden = True
-    # A rotation or scale about a far-off point moves the element as far.
-    if any(k in ("transform", "rotate", "scale", "translate") and v not in CSS_WIDE for k, v in spaced) and any(
-            k == "transform-origin" and _origin_far(v) for k, v in spaced):
+    if _transforms_hide(spaced):
         hidden = True
     return hidden, (zero[0], zero[1])
 
@@ -431,49 +429,12 @@ def _far(token: str, both_ways: bool = True) -> bool:
     return px <= -FAR_PX or (both_ways and px >= FAR_PX)
 
 
-def _shift_hides(token: str, z: bool = False) -> bool:
-    """Whether one translate length moves its element off the screen. Any shift towards or away from the reader
-    (z) can put it behind them under a perspective, so that fails closed."""
-    n = _css_number(token)
-    if n is None or n[1] == "?":
-        return True
-    return n[0] != 0 if z else _far(token)
-
-
 def _angle_deg(token: str) -> float | None:
     """An angle in degrees, or None when it isn't one."""
     n = _css_number(token)
     if n is None or n[1] == "?" or (n[1] == "" and n[0] != 0) or (n[1] and n[1] not in ANGLE_DEG):
         return None
     return n[0] * ANGLE_DEG.get(n[1], 0.0)
-
-
-def _rotate_hides(value: str) -> bool:
-    """Whether a rotate property turns its element edge-on: any rotation but a flat one (an angle, or z and an
-    angle) fails closed."""
-    if value in CSS_WIDE:
-        return False
-    parts = value.split()
-    if len(parts) == 2 and parts[0] == "z":
-        parts = parts[1:]
-    return len(parts) != 1 or _angle_deg(parts[0]) is None
-
-
-def _origin_far(value: str) -> bool:
-    """Whether a transform-origin sits far enough off the element that turning or scaling about it moves the
-    element off the screen."""
-    for t in value.split():
-        if t in ("left", "right", "top", "bottom", "center") or t in CSS_WIDE:
-            continue
-        n = _css_number(t)
-        if n is None or n[1] == "?":
-            return True
-        if n[1] == "%":
-            if not -100 <= n[0] <= 200:
-                return True
-        elif n[1] not in PX or abs(n[0] * PX[n[1]]) >= FAR_PX:
-            return True
-    return False
 
 
 def _filter_hides(value: str) -> bool:
@@ -502,72 +463,180 @@ def _length_px(n: tuple[float, str], font_px: float) -> float | None:
     """A length from _css_number in CSS pixels, or None when it depends on more than is known here (%, lh, ex). A
     bare number counts as pixels, so an invalid one errs towards a small box."""
     value, unit = n
-    scale = LENGTH_PX.get(unit) or {"": 1, "em": font_px, "rem": ROOT_PX}.get(unit)
+    scale = LENGTH_PX.get(unit) or {"": 1, "em": font_px, "rem": ROOT_PX, "ex": font_px / 2, "ch": font_px / 2,
+                                     "cap": font_px * 0.7, "ic": font_px}.get(unit)
     return None if scale is None else value * scale
 
 
-def _scale_hides(value: str) -> bool:
-    """Whether a scale property shrinks its element to nothing: a factor under 0.05 (5%), or one that can't be
-    worked out here, which fails closed."""
-    if value in ("none", "inherit", "initial", "unset", "revert", "revert-layer"):
+def _transforms_hide(spaced: list[tuple[str, str]]) -> bool:
+    """Whether an element's transforms squeeze it to nothing, blow it up past reading, turn it edge-on, or move it
+    off the screen. The translate, rotate and scale properties and the transform list come to one matrix, applied
+    about the transform-origin, as a browser applies them; each declaration is also tried alone, since a browser
+    skips one it can't read. One that can't be worked out here, or isn't flat, fails closed."""
+    readers = {"translate": _translate_matrix, "rotate": _rotate_matrix, "scale": _scale_matrix,
+               "transform": _transform_matrix}
+    found = {k: [readers[k](v) for kk, v in spaced if kk == k] for k in readers}
+    if not any(found.values()):
         return False
-    nums = [_css_number(t) for t in value.split()]
-    return not nums or any(n is None or n[1] not in ("", "%") or abs(n[0]) < (5 if n[1] == "%" else 0.05)
-                           for n in nums)
+    every = [m for ms in found.values() for m in ms]
+    if any(m is None or _matrix_hides(m) for m in every):
+        return True
+    whole = IDENTITY
+    for k in ("translate", "rotate", "scale", "transform"):   # CSS Transforms 2's order
+        whole = _multiply(whole, found[k][-1] if found[k] else IDENTITY)
+    origins = [_origins(v) for k, v in spaced if k == "transform-origin"] or [[(0.0, 0.0)]]
+    return any(o is None for o in origins) or any(_matrix_hides(whole, o) for os in origins for o in os)
 
 
-def _transform_hides(value: str) -> bool:
-    """Whether a transform squeezes its element to nothing, turns it edge-on, or moves it off the screen: a scale
-    or matrix to (near) nothing, a skew of (near) a right angle, any 3D rotation or shift towards the reader, or a
-    move of 500 px or more. A function not listed, or one that can't be worked out here (calc(), var()), fails
-    closed."""
+def _multiply(m: tuple, n: tuple) -> tuple:
+    """Two 2D matrices (a, b, c, d, e, f), m applied after n."""
+    a1, b1, c1, d1, e1, f1 = m
+    a2, b2, c2, d2, e2, f2 = n
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2, a1 * c2 + c1 * d2, b1 * c2 + d1 * d2, a1 * e2 + c1 * f2 + e1,
+            b1 * e2 + d1 * f2 + f1)
+
+
+def _matrix_hides(m: tuple, origin: tuple[float, float] = (0.0, 0.0)) -> bool:
+    """Whether a 2D matrix, about an origin given from the box's centre, squeezes its element to a line (its
+    narrower side under 5% of its size), blows it up more than about ten times, or moves its centre 500 px or more."""
+    if not all(math.isfinite(v) for v in m):
+        return True
+    a, b, c, d, e, f = m
+    norm = math.hypot(a, b, c, d)
+    ox, oy = origin
+    dx = e + (1 - a) * ox - c * oy   # where the centre goes: the shift, plus (I - L) times the origin
+    dy = f - b * ox + (1 - d) * oy
+    return (abs(a * d - b * c) <= 0.05 * norm or norm > 15 or not math.isfinite(dx + dy) or abs(dx) >= FAR_PX
+            or abs(dy) >= FAR_PX)
+
+
+def _shift_px(token: str) -> float | None:
+    """A translate length in CSS pixels, a % of the element's own box read as of a box as wide as a mail; None when
+    it can't be worked out here, or moves the element half its box or more back (or its whole box on)."""
+    n = _css_number(token)
+    if n is None or n[1] == "?":
+        return None
+    if n[1] == "%":
+        return None if n[0] <= -50 or n[0] >= 100 else n[0] * BOX_PX / 100
+    if n[1] in PX:
+        return n[0] * PX[n[1]]
+    return None if n[0] else 0.0
+
+
+def _factor(token: str) -> float | None:
+    n = _css_number(token)
+    if n is None or n[1] not in ("", "%"):
+        return None
+    return n[0] / 100 if n[1] == "%" else n[0]
+
+
+def _function_matrix(fn: str, parts: list[str]) -> tuple | None:
+    """One transform function's 2D matrix, or None when it isn't one listed, can't be worked out here, or isn't
+    flat: any 3D rotation, any shift towards or away from the reader (behind them under a perspective), a skew
+    within 5 degrees of a right angle."""
+    if fn not in TRANSFORM_FUNCTIONS or not parts or fn in ("rotatex", "rotatey", "rotate3d"):
+        return None
+    if fn == "perspective":
+        return IDENTITY if len(parts) == 1 else None
+    if fn in ("rotate", "rotatez"):
+        deg = _angle_deg(parts[0]) if len(parts) == 1 else None
+        if deg is None:
+            return None
+        r = math.radians(deg)
+        return (math.cos(r), math.sin(r), -math.sin(r), math.cos(r), 0.0, 0.0)
+    if fn.startswith("skew"):
+        angles = [_angle_deg(p) for p in parts]
+        if len(parts) > (2 if fn == "skew" else 1) or any(d is None or 85 <= d % 180 <= 95 for d in angles):
+            return None
+        ax, ay = {"skew": (angles + [0.0])[:2], "skewx": (angles[0], 0.0), "skewy": (0.0, angles[0])}[fn]
+        return (1.0, math.tan(math.radians(ay)), math.tan(math.radians(ax)), 1.0, 0.0, 0.0)
+    if fn.startswith(("translate", "scale")):
+        axes = {"": "xy", "x": "x", "y": "y", "z": "z", "3d": "xyz"}[fn.removeprefix("translate").removeprefix("scale")]
+        moves = fn.startswith("translate")
+        vals = [_shift_px(p) if moves else _factor(p) for p in parts]
+        if len(parts) > len(axes) or (axes == "xyz" and len(parts) != 3) or None in vals:
+            return None
+        got = {"x": 0.0, "y": 0.0, "z": 0.0} if moves else {"x": 1.0, "y": 1.0, "z": 1.0}
+        got.update(zip(axes, vals))
+        if fn == "scale" and len(vals) == 1:
+            got["y"] = vals[0]
+        if got["z"] != (0.0 if moves else 1.0):
+            return None
+        return (1.0, 0.0, 0.0, 1.0, got["x"], got["y"]) if moves else (got["x"], 0.0, 0.0, got["y"], 0.0, 0.0)
+    nums = [_css_number(p) for p in parts]
+    if any(n is None or n[1] for n in nums):
+        return None
+    vals = [n[0] for n in nums]
+    if fn == "matrix3d":
+        # Only a flat one, the same as a matrix(): anything else tilts, projects or rescales it.
+        if len(vals) != 16 or any(vals[i] for i in (2, 3, 6, 7, 8, 9, 11, 14)) or vals[10] != 1 or vals[15] != 1:
+            return None
+        vals = [vals[0], vals[1], vals[4], vals[5], vals[12], vals[13]]
+    return tuple(vals) if len(vals) == 6 else None
+
+
+def _transform_matrix(value: str) -> tuple | None:
+    """The 2D matrix a transform list comes to; None when it can't be worked out here (calc(), var(), a nested
+    function) or isn't flat."""
     if value in CSS_WIDE:
-        return False
+        return IDENTITY
     calls = CSS_CALL.findall(value)
     if not calls or CSS_CALL.sub("", value).strip():
-        return True   # something besides a list of functions: nested calc(), var() and the like
+        return None
+    whole = IDENTITY
     for fn, args in calls:
-        parts = [a for a in re.split(r"[\s,]+", args.strip()) if a]
-        if fn not in TRANSFORM_FUNCTIONS or fn in ("rotatex", "rotatey", "rotate3d") or not parts:
-            return True
-        if fn in ("rotate", "rotatez"):
-            if len(parts) != 1 or _angle_deg(parts[0]) is None:
-                return True
+        m = _function_matrix(fn, [a for a in re.split(r"[\s,]+", args.strip()) if a])
+        if m is None:
+            return None
+        whole = _multiply(whole, m)
+    return whole
+
+
+def _translate_matrix(value: str) -> tuple | None:
+    parts = value.split()
+    return IDENTITY if value in CSS_WIDE else _function_matrix("translate3d" if len(parts) == 3 else "translate",
+                                                                parts)
+
+
+def _rotate_matrix(value: str) -> tuple | None:
+    parts = value.split()
+    if value in CSS_WIDE:
+        return IDENTITY
+    if len(parts) == 2 and parts[0] == "z":
+        parts = parts[1:]
+    return _function_matrix("rotate", parts) if len(parts) == 1 else None
+
+
+def _scale_matrix(value: str) -> tuple | None:
+    parts = value.split()
+    return IDENTITY if value in CSS_WIDE else _function_matrix("scale3d" if len(parts) == 3 else "scale", parts)
+
+
+def _origins(value: str) -> list[tuple[float, float]] | None:
+    """Where a transform-origin may sit, from the box's centre, as of a box as wide as a mail: keywords can come in
+    either order, so both readings. None when it can't be worked out here or isn't flat."""
+    parts = value.split()
+    if value in CSS_WIDE:
+        return [(0.0, 0.0)]
+    if not 1 <= len(parts) <= 3:
+        return None
+    if len(parts) == 3:
+        z = _css_number(parts[2])
+        if z is None or z[1] == "?" or z[0]:
+            return None
+        parts = parts[:2]
+    half = BOX_PX / 2
+    offsets = []
+    for t in parts:
+        if t in ("left", "top", "right", "bottom", "center"):
+            offsets.append({"left": -half, "top": -half, "right": half, "bottom": half, "center": 0.0}[t])
             continue
-        if fn.startswith("skew"):
-            if len(parts) > 2 or any((d := _angle_deg(p)) is None or 85 <= d % 180 <= 95 for p in parts):
-                return True
-            continue
-        if fn == "perspective":
-            continue
-        nums = [_css_number(p) for p in parts]
-        if any(n is None or n[1] == "?" for n in nums):
-            return True
-        if fn.startswith("translate"):
-            axes = {"translatex": "x", "translatey": "y", "translatez": "z"}.get(fn, "xyz")
-            if len(parts) > len(axes) or (fn == "translate" and len(parts) > 2) or any(
-                    _shift_hides(p, z=axis == "z") for p, axis in zip(parts, axes)):
-                return True
-            continue
-        if fn.startswith("scale"):
-            if any(n[1] not in ("", "%") or abs(n[0]) < (5 if n[1] == "%" else 0.05) for n in nums):
-                return True
-            continue
-        if any(n[1] for n in nums):
-            return True
-        vals = [n[0] for n in nums]
-        if fn == "matrix3d":
-            # Only a flat one, the same as a matrix(): anything else tilts, projects or rescales it.
-            if len(vals) != 16 or any(vals[i] for i in (2, 3, 6, 7, 8, 9, 11, 14)) or vals[10] != 1 or vals[15] != 1:
-                return True
-            vals = [vals[0], vals[1], vals[4], vals[5], vals[12], vals[13]]
-        if len(vals) != 6:
-            return True
-        a, b, c, d, e, f = vals
-        # Squeezed to a line: its narrower side under 5% of its size, or moved off the screen.
-        if abs(a * d - b * c) <= 0.05 * math.hypot(a, b, c, d) or abs(e) >= FAR_PX or abs(f) >= FAR_PX:
-            return True
-    return False
+        n = _css_number(t)
+        if n is None or n[1] == "?" or (n[1] != "%" and n[1] not in PX):
+            return None
+        offsets.append(n[0] * BOX_PX / 100 - half if n[1] == "%" else n[0] * PX[n[1]] - half)
+    x, y = (offsets + [0.0])[:2]
+    return [(x, y), (y, x)]
 
 
 def hidden_style(style: str, font_px: float = ROOT_PX, parent_box: tuple[bool, bool] = (False, False)) -> bool:
@@ -842,11 +911,12 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
             px = min(px, parent_px)
         if depth == 0:   # so rem never measures larger than a browser's default either
             root_px = px
-        # A table, its rows and its cells grow to fit what's in them, as long as the style leaves them tables: a
-        # cell's width holds only in a table laid out fixed.
+        # A table, its rows and its cells grow to fit what's in them, as long as the style leaves them tables (no
+        # display, float or position, any of which can make one a block): a cell's width holds only in a table laid
+        # out fixed.
         if tag == "table":
             fixed = any(k == "table-layout" and v != "auto" for k, v in _declarations(style))
-        plain = tag in TABLE_PARTS and not any(k == "display" for k, _ in _declarations(style))
+        plain = tag in TABLE_PARTS and not any(k in ("display", "float", "position") for k, _ in _declarations(style))
         hidden, box = _style_effects(style, px, parent_box,
                                      grows=(plain, plain and (tag not in CELLS or not fixed)))
         # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions. A shadow
