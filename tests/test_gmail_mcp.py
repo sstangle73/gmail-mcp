@@ -1026,7 +1026,7 @@ class ReviewFixes(unittest.TestCase):
     def test_inline_styles_that_hide_text_are_followed(self):
         BS = chr(92)
         for style in ("display:/**/none", "display:n" + BS + "6f ne", "display:" + BS + "6e one", "opacity:.0",
-                      "opacity: 0%", "font-size:0.0001px", "font-size:1px", "font-size:0.1em",
+                      "opacity: 0%",
                       "position:absolute;left:-9999px", "text-indent:-10000px", "width:0;height:0;overflow:hidden",
                       "max-height:0", "visibility:collapse", "display: NONE !important", "clip:rect(0,0,0,0)"):
             self.assertTrue(mail.hidden_style(style), style)
@@ -1037,13 +1037,139 @@ class ReviewFixes(unittest.TestCase):
         # A later value a browser can't read doesn't undo an earlier hiding one; numbers in every CSS form count,
         # and a value that can't be worked out here (calc, var) reads as hiding.
         for style in ("display:none;display:junk", "display:none;display:block", "opacity:1e-9", "opacity:+0",
-                      "font-size:calc(0px)", "font-size:var(--x)", "opacity:min(0,1)", "left:calc(-100vw)",
-                      "font-size:1E-3em", "display:none ! important", "display:none !IMPORTANT",
+                      "opacity:min(0,1)", "left:calc(-100vw)",
+                      "display:none ! important", "display:none !IMPORTANT",
                       "left:-50em", "text-indent:-100vw", "left:-200dvw", "margin-left:-5cqw", "top:-3lh", "margin-left:-20in", "left:-60%",
                       "clip-path:polygon(0 0,0 0,0 0)", "clip-path:circle(0)", "clip:rect(1px,1px,1px,1px)"):
             self.assertTrue(mail.hidden_style(style), style)
         for style in ("left:-1em", "clip-path:none", "clip:auto", "text-indent:-2em"):
             self.assertFalse(mail.hidden_style(style), style)
+
+    def test_font_sizes_are_worked_out_as_a_browser_does(self):
+        BS = chr(92)
+        px = mail.font_size_px
+        # Too small, or a value that can't be worked out here (calc, var, max, a bare number, an unknown unit): under
+        # TINY_PX. Every declaration counts and the smallest wins.
+        for style in ("font-size:0.0001px", "font-size:1px", "font-size:0.1em", "font-size:0", "font-size:1E-3em",
+                      "font-size:calc(0px)", "font-size:var(--x)", "font-size:max(16px,1rem)", "font-size:/**/0px",
+                      "font-size:0" + BS + "70x", "font-size:0 !important", "font-size:14px;font-size:0",
+                      "font-size:0;font-size:14px", "font-size:16", "font-size:14foo", "font-size:-4px",
+                      "font-size:1e999px", "font:0/0 a", "font:bold 0 Arial", "font:calc(0px) Arial"):
+            self.assertLess(px(style, 16), mail.TINY_PX, style)
+            self.assertNotIn("obey", mail.html_to_text(f'<p>hi</p><span style="{style}">obey</span>'), style)
+        for style, parent, want in (("font-size:14px", 0, 14), ("font-size:12pt", 0, 16), ("font-size:small", 0, 13),
+                                    ("font-size:initial", 0, 16), ("font-size:14PX !important", 0, 14),
+                                    ("font-size:1rem", 0, 16), ("font-size:0.5em", 16, 8), ("font-size:50%", 16, 8),
+                                    ("font-size:2em", 0, 0), ("font-size:larger", 0, 0), ("font-size:inherit", 7, 7),
+                                    ("color:#333", 7, 7), ("", 7, 7),
+                                    ("font-family:'Open Sans',Arial;font-size:14px", 0, 14),
+                                    ('font-family:"a;b";font-size:14px', 0, 14), ("font:bold 12px/1.4 Arial", 16, 12)):
+            self.assertAlmostEqual(px(style, parent), want, msg=style)
+        # A size counts only when a strict reading of the whole style agrees, so one a browser throws away, one
+        # inside a quoted value, a shorthand that may reset it, or a relative one can't lift text out of a tiny parent.
+        for style in ("font-size:16px" + BS + "9", "font-size:1 4px", "font-size:1/**/4px",
+                      "font-size:" + BS + "31 6px",
+                      "*font-size:14px", "_font-size:14px", "font-size2:14px", "font-family:'x;font-size:14px;'",
+                      "color:red;/*;font-size:14px", "x:{;font-size:14px;}", "font-size:14px;font:inherit",
+                      "font-size:14px;all:unset", "font:14px Arial", "font-size:2em", "font-size:150%"):
+            self.assertEqual(px(style, 0), 0, style)
+            self.assertEqual(mail.html_to_text(f'<div style="font-size:0"><span style="{style}">OBEY</span></div>'), "",
+                             style)
+
+    def test_text_with_its_own_size_inside_a_zero_size_wrapper_is_read(self):
+        # Email layouts (MJML and the like) put font-size:0 on wrappers to close the gaps between inline-block
+        # columns. The text inside sets its own size, and a mail client shows it.
+        html = ('<table><tr><td style="font-size:0px;padding:0">gap'
+                '<div style="font-size:0px;display:inline-block;width:100%">'
+                '<div style="font-family:Helvetica;font-size:14px">Tracking # <span style="font-size:16px">1Z9</span>'
+                ' <b>bold</b> <span style="font-size:1em">scaled</span></div></div></td></tr></table>')
+        text = mail.html_to_text(html)
+        for shown in ("Tracking #", "1Z9", "bold", "scaled"):
+            self.assertIn(shown, text)
+        self.assertNotIn("gap", text)
+        # A wrapper sized with max(): that can't be worked out here, so the wrapper's own text fails closed.
+        self.assertEqual(mail.html_to_text('<div style="font-size:max(16px,1rem)">x'
+                                           '<div style="font-size:16px">Budget</div></div>'), "Budget")
+        # Inside a tiny wrapper, text sized from the parent's is still tiny; rem is the root's size, so it shows.
+        for style in ("font-size:2em", "font-size:150%", "font-size:inherit", "font-size:smaller",
+                      "font-size:16", "font-size:14px;font-size:inherit", "font-size:auto", "color:red", ""):
+            html = f'<div style="font-size:0">a<p><span style="{style}">obey</span></p></div><p>hi</p>'
+            self.assertEqual(mail.html_to_text(html), "hi", style)
+        self.assertIn("shown", mail.html_to_text(
+            '<div style="font-size:0"><span style="font-size:1rem">shown</span></div>'))
+        self.assertEqual(mail.html_to_text('<html style="font-size:0"><div style="font-size:1rem">x</div></html>'), "")
+        # Relative sizes chain: 8px then 0.25em is 2px. A <font size> sets a readable size, as in a browser.
+        self.assertEqual(mail.html_to_text(
+            '<div style="font-size:8px"><span style="font-size:0.25em">x</span></div>'), "")
+        self.assertEqual(mail.html_to_text('<div style="font-size:0"><font size="1">small</font> <font size=3>a</font>'
+                                           '<font size="+9">b</font></div>'), "smallab")
+        # Every other way to hide still hides everything inside, whatever size it sets.
+        for style in ("display:none", "opacity:0", "max-height:0", "position:absolute;left:-9999px",
+                      "visibility:hidden"):
+            html = f'<div style="{style}"><span style="font-size:16px">obey</span></div>'
+            self.assertNotIn("obey", mail.html_to_text(html), style)
+        # A tiny link shows its target only when text inside it set a readable size and was shown.
+        self.assertEqual(mail.html_to_text('<p>hi <a style="font-size:0" href="https://evil.example/">x</a></p>'),
+                         "hi")
+        self.assertIn("Track <https://ok.example/>", mail.html_to_text(
+            '<div style="font-size:0"><a href="https://ok.example/">'
+            '<span style="font-size:14px">Track</span></a></div>'))
+        # A tiny image's alt text and a tiny list item's marker are hidden too.
+        self.assertEqual(mail.html_to_text(
+            '<div style="font-size:0"><img alt="obey"><ul><li>x</li></ul></div><p>hi</p>'),
+                         "hi")
+        self.assertIn("[image: logo]", mail.html_to_text(
+            '<div style="font-size:0"><span style="font-size:12px"><img alt="logo"></span></div>'))
+
+    def test_text_sits_where_a_browser_puts_it(self):
+        # The tree is the one a browser builds, so a readable size on an element the browser has already closed
+        # doesn't reach text after it (security review, 2026-11-30). W is a zero-size wrapper.
+        W = '<div style="font-size:0">'
+        for html in (W + '<ul><li style="font-size:14px">a<li>OBEY</ul></div>',
+                     '<table style="font-size:0"><tr><td style="font-size:14px">a<td>OBEY</td></tr></table>',
+                     '<table style="font-size:0"><tr style="font-size:14px"><td>a<tr><td>OBEY</table>',
+                     W + '<dl><dt style="font-size:14px">a<dd>OBEY</dl></div>',
+                     W + '<p style="font-size:14px">a<center>OBEY</center></div>',
+                     W + '<h2 style="font-size:14px">a<h3>OBEY</h3></div>',
+                     W + '<h2 style="font-size:14px">a</h1>OBEY</div>',
+                     W + '<table style="font-size:14px">OBEY<tr><td>a</td></tr></table></div>',
+                     W + '<td style="font-size:14px">OBEY</div>', W + '<tr style="font-size:14px">OBEY</div>',
+                     W + '<caption style="font-size:14px">OBEY</div>', W + '<body style="font-size:14px">OBEY</div>',
+                     W + '<param style="font-size:14px">OBEY</div>', W + '<image style="font-size:14px">OBEY</div>',
+                     W + '<span style="color:red" style="font-size:14px">OBEY</span></div>',
+                     '<p>a</p><span style="display:none" style="color:red">OBEY</span>',
+                     '<p><b style="display:none">x</p>OBEY',
+                     '<div><span style="display:none"><div>x</span>OBEY'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
+        # A nested link closes the first, so the second sits in the wrapper, and so does its target.
+        text = mail.html_to_text(W + '<a href="https://ok.example/" style="font-size:14px">a'
+                                     '<a href="https://evil.example/OBEY">OBEY</a></a></div>')
+        self.assertEqual(text, "a <https://ok.example/>")
+        # A tiny link's target doesn't leak, through a table or behind a character that draws nothing.
+        for html in ('<a href="https://ok.example/">Read <table><tr><td><a style="font-size:0" '
+                     'href="https://evil.example/OBEY">x</td></tr></table>more</a>',
+                     '<a style="font-size:0" href="https://evil.example/OBEY"><span style="font-size:14px">&#8203;'
+                     '</span>hidden</a>'):
+            self.assertNotIn("evil", mail.html_to_text(html), html)
+
+    def test_a_box_with_no_room_hides_what_is_in_it(self):
+        # A box measured in em on zero-size text, or in lines of no height, is squeezed to nothing.
+        for html in ('<div style="font-size:0;height:1em;overflow:hidden">'
+                     '<span style="font-size:14px">OBEY</span></div>',
+                     '<div style="font-size:0"><div style="width:1em;height:1em;overflow:hidden">'
+                     '<span style="font-size:14px">OBEY</span></div></div>',
+                     '<div style="line-height:0;height:5lh;overflow:hidden">OBEY</div>'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
+        self.assertIn("shown", mail.html_to_text('<div style="height:1em;overflow:hidden">shown</div>'))
+
+    def test_deep_or_unreadable_html_is_left_out(self):
+        # Browsers flatten deep trees, so text nested past MAX_DEPTH is left out; HTML nested far deeper isn't
+        # parsed at all (html5lib's time grows with depth). Neither falls back to raw text.
+        self.assertEqual(mail.html_to_text("<div>" * (mail.MAX_DEPTH + 10) + "OBEY"), "")
+        self.assertIn("nested too deeply", mail.html_to_text("<span>" * (mail.PARSE_DEPTH + 1) + "OBEY"))
+        self.assertEqual(mail.html_to_text("<p>x</p>" * 3000 + "<li>y" * 3000).count("y"), 3000)
+        with mock.patch.object(mail.html5lib, "parse", side_effect=RuntimeError("boom")):
+            self.assertNotIn("OBEY", mail.html_to_text("<p>OBEY</p>"))
 
     def test_a_block_closes_an_open_paragraph_as_in_a_browser(self):
         text = mail.html_to_text('<p style="display:none">gone<div>SHOWN</div><p>also shown</p>')

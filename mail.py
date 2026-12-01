@@ -1,5 +1,5 @@
-"""Mail handling with Python's own email and html.parser: reading Gmail API messages as plain text, and building the
-messages this server sends. Nothing here makes a network call, so it never fetches an image or a link.
+"""Mail handling with Python's own email package and html5lib: reading Gmail API messages as plain text, and
+building the messages this server sends. Nothing here makes a network call, so it never fetches an image or a link.
 
 Everything a message holds was written by someone else. Text that goes to Claude is cleaned of characters that don't
 show (clean()), and bodies are fenced as untrusted (fence()). Text that Claude writes for sending is checked instead:
@@ -10,15 +10,16 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import html
+import math
 import re
 import unicodedata
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses
-from html.parser import HTMLParser
 from typing import Any
+
+import html5lib
 
 # Cleaning text: the same rules as telegram-mcp's server.clean().
 VARIATION_SELECTOR = re.compile("[\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
@@ -148,7 +149,10 @@ def cap(text: str, limit: int) -> str:
     return text[:limit] + f"\n[... cut here: {len(text) - limit} more characters]"
 
 
-# HTML to text.
+# HTML to text. html5lib builds the tree a browser builds from an email's HTML, by the HTML standard's own parsing
+# rules (implied end tags, misnested tags, a hidden <b> rebuilt after </p>, a nested link closing the first), so
+# "would a mail client show this text?" is asked of the elements a mail client has. A tree built any other way can
+# put text inside an element the browser closed before it (security review, 2026-11-30).
 
 CSS_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?|\\(.)", re.S)
 NUMBER = re.compile(r"([+-]?(?:[0-9]*[.])?[0-9]+(?:e[+-]?[0-9]+)?)([a-z%]*)")
@@ -157,6 +161,20 @@ PX = {"px": 1, "em": 16, "rem": 16, "ex": 8, "ch": 8, "pt": 4 / 3, "pc": 16, "in
 SIZE_WORDS = {"xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller",
               "larger", "auto", "none", "normal", "fit-content", "max-content", "min-content", "inherit", "initial",
               "unset", "revert", "revert-layer", "visible"}
+
+ROOT_PX = 16.0   # a browser's default font size
+TINY_PX = 3.0    # text smaller than this, in CSS pixels, can't be read
+LENGTH_PX = {"px": 1, "pt": 4 / 3, "pc": 16, "in": 96, "cm": 96 / 2.54, "mm": 96 / 25.4, "q": 96 / 101.6,
+             "vw": 3.2, "vh": 3.2, "vmin": 3.2, "vmax": 3.2}   # viewport units as on a 320 px screen, the smallest
+# mail is read on, so a guess errs towards too small
+KEYWORD_PX = {"xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 18, "x-large": 24, "xx-large": 32,
+              "xxx-large": 48, "initial": 16}
+INHERITS = {"inherit", "unset", "revert", "revert-layer"}
+FONT_TAG_PX = (10, 13, 16, 18, 24, 32, 48)   # <font size="1"> to "7"
+FONT_UNITS = {"em", "ex", "ch", "cap", "ic", "lh"}   # lengths measured from the element's own text
+PLAIN_SIZE = re.compile(r"(?:(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:px|pt|rem)|" + "|".join(KEYWORD_PX)
+                        + r")(?:\s*!\s*important)?")
+PLAIN_DECLARATION = re.compile(r"\s*(-{0,2}[a-z][a-z0-9-]*)\s*:(.*)", re.S)
 
 
 def _css_number(value: str) -> tuple[float, str] | None:
@@ -168,22 +186,74 @@ def _css_number(value: str) -> tuple[float, str] | None:
     return None if not value or value in SIZE_WORDS else (0.0, "?")
 
 
-def hidden_style(style: str) -> bool:
-    """Whether an inline style hides its element's text: not shown, transparent, too small to read, squeezed to
-    nothing, or pushed off the screen. Comments and escapes are undone first (display:/**/none, n\\6f ne). Classes
-    from a style sheet aren't followed: that's what the untrusted-content fence is for."""
+def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]:
+    """An inline style's declarations as (property, value), lower case and without !important, read loosely so that
+    whatever might hide text counts: comments and escapes are undone first (display:/**/none, n\\6f ne), and
+    whitespace in a value is taken out (kept, as single spaces, with keep_space)."""
     style = re.sub(r"/[*].*?[*]/", "", style, flags=re.S)
     style = CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), style)
-    # Every declaration counts, not only the last of each property: a browser skips a value it can't read, so
-    # display:none;display:junk still hides. Reading any hiding declaration as hiding fails closed (security scan,
-    # 2026-11-08); the cost is that display:none;display:block hides text the user would see.
     decl: list[tuple[str, str]] = []
     for part in style.lower().split(";"):
         k, sep, v = part.partition(":")
         if sep:
-            v = re.sub(r"\s+", "", v)   # whitespace first, so "none ! important" loses its priority too
-            decl.append((re.sub(r"[^a-z-]", "", k), re.sub(r"!important$", "", v)))
+            # whitespace first, so "none ! important" loses its priority too
+            v = re.sub(r"\s+", " " if keep_space else "", v).strip()
+            decl.append((re.sub(r"[^a-z-]", "", k), re.sub(r"\s*!\s*important$", "", v)))
+    return decl
+
+
+def _plain_declarations(style: str) -> list[tuple[str, str]] | None:
+    """An inline style read strictly, as (property, value) pairs; None when anything in it could read differently
+    to a browser: a comment, an escape, a brace, an unclosed quote or bracket, or a declaration that isn't
+    name: value (*font-size, _font-size)."""
+    if "\\" in style or "{" in style or "}" in style or "/*" in style:
+        return None
+    parts, buf, quote, depth = [], [], "", 0
+    for ch in style:
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch in "\r\n\f":   # a quoted string can't run over a line
+                return None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == ";" and not depth:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    if quote or depth:
+        return None
+    parts.append("".join(buf))
+    out = []
+    for part in parts:
+        if part.strip():
+            m = PLAIN_DECLARATION.fullmatch(part.lower())
+            if not m:
+                return None
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def hidden_style(style: str, font_px: float = ROOT_PX) -> bool:
+    """Whether an inline style hides its element's text and everything inside it: not shown, transparent, squeezed
+    to nothing, or pushed off the screen. font_px is the element's own font size: a box measured in em on text too
+    small to read is squeezed to nothing too. Text too small to read is font_size_px()'s, because text inside can
+    set a readable size of its own. Classes from a style sheet aren't followed: that's what the untrusted-content
+    fence is for."""
+    # Every declaration counts, not only the last of each property: a browser skips a value it can't read, so
+    # display:none;display:junk still hides. Reading any hiding declaration as hiding fails closed (security scan,
+    # 2026-11-08); the cost is that display:none;display:block hides text the user would see.
+    decl = _declarations(style)
     squeezed = any(k == "overflow" and v.startswith(("hidden", "clip")) for k, v in decl)
+    no_lines = font_px < TINY_PX or any(k == "line-height" and (n := _css_number(v)) is not None and n[0] <= 0
+                                        for k, v in decl)
     for k, v in decl:
         n = _css_number(v)
         if (k == "display" and v.startswith("none")) or (k == "visibility" and v.startswith(("hidden",
@@ -191,10 +261,8 @@ def hidden_style(style: str) -> bool:
             return True
         if k == "opacity" and n is not None and n[0] < (5 if n[1] == "%" else 0.05):
             return True
-        if k == "font-size" and n is not None and n[0] < {"em": 0.2, "rem": 0.2, "%": 20, "ex": 0.4,
-                                                          "ch": 0.4}.get(n[1], 2):
-            return True
-        if k in ("max-height", "height", "max-width", "width") and n is not None and n[0] <= 0 and (
+        if k in ("max-height", "height", "max-width", "width") and n is not None and (
+                n[0] <= 0 or (n[1] in FONT_UNITS and (font_px < TINY_PX or (n[1] == "lh" and no_lines)))) and (
                 squeezed or k.startswith("max-")):
             return True
         if k in ("left", "top", "right", "text-indent", "margin-left", "margin-top") and n is not None and (
@@ -208,114 +276,172 @@ def hidden_style(style: str) -> bool:
     return False
 
 
-class _Text(HTMLParser):
-    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr", "pre",
-             "section", "article", "header", "footer", "ul", "ol"}
-    SKIP = {"script", "style", "head", "title", "noscript", "template", "svg"}
+def _size_px(value: str, parent: float, root: float) -> float:
+    """One font-size value in CSS pixels. A value that can't be worked out here (calc(), var(), max(), a bare
+    number, a unit not listed) is 0, which fails closed."""
+    if value in KEYWORD_PX:
+        return KEYWORD_PX[value]
+    if value in INHERITS:
+        return parent
+    if value in ("larger", "smaller"):
+        return parent * 1.2 if value == "larger" else parent / 1.2
+    m = NUMBER.fullmatch(value)
+    n = float(m.group(1)) if m else 0.0
+    if not m or not math.isfinite(n) or n < 0:
+        return 0.0
+    unit = m.group(2)
+    if unit in LENGTH_PX:
+        return n * LENGTH_PX[unit]
+    return n * {"em": parent, "%": parent / 100, "ex": parent / 2, "ch": parent / 2, "rem": root}.get(unit, 0.0)
 
-    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
-    # Opening one of these closes an open <p>, as in a browser: <p style="display:none">x<div>shown</div>.
-    CLOSES_P = {"address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption",
-                "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "menu", "nav",
-                "ol", "p", "pre", "section", "table", "ul"}
 
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out: list[str] = []
-        self.skip = 0
-        self.links: list[str | None] = []
-        self.open: list[tuple[str, bool]] = []   # open elements, and whether each began a hidden or skipped part
+def _font_px(value: str, parent: float, root: float) -> float:
+    """The size in a font shorthand (font: bold 12px/1.4 Arial): the first token with a unit, a size word, or a
+    size/line-height pair; a bare number before it is a weight. None found is 0, which fails closed."""
+    if value in INHERITS:
+        return parent
+    for token in value.split():
+        head, slash, _ = token.partition("/")
+        m = NUMBER.fullmatch(head)
+        if slash or head in KEYWORD_PX or head in ("larger", "smaller") or (m and m.group(2)):
+            return _size_px(head, parent, root)
+    return 0.0
 
-    # A <p> is closed only when it's "in button scope": one of these between it and the new element keeps it open
-    # (HTML's parsing rules). Closing past one would end a hidden part a browser keeps open, as in
-    # <p><button><span style="display:none"><div>still hidden (security review, 2026-11-08).
-    P_SCOPE = {"applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button", "svg",
-               "math", "mi", "mo", "mn", "ms", "mtext", "annotation-xml", "foreignobject", "desc", "title"}
 
-    def _close_p(self):
-        for i in range(len(self.open) - 1, -1, -1):
-            t = self.open[i][0]
-            if t in self.P_SCOPE:
-                return
-            if t == "p":
-                for _, hidden in self.open[i:]:
-                    if hidden:
-                        self.skip = max(0, self.skip - 1)
-                del self.open[i:]
-                return
+def font_size_px(style: str, parent: float, root: float = ROOT_PX, default: float | None = None) -> float:
+    """An element's font size in CSS pixels, from its inline style as a browser works it out: em and % from the
+    parent's size, rem from the root's. With no size in the style it's default (a <font size>'s), else the parent's.
 
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag in self.CLOSES_P:
-            self._close_p()
+    Email layouts put font-size:0 on wrappers to close the gaps between columns, and the text inside sets its own
+    size, which a mail client shows; text sized from a tiny parent's (em, %) stays tiny. It fails closed: every
+    declaration counts and the smallest reading wins, and only a plain size (px, pt, rem or a size word) that a
+    strict reading of the whole style agrees on can make text larger than its parent's. A size a browser would
+    throw away (*font-size, 16px\\9, one inside a quoted value), a relative one, or a font or all shorthand that may
+    reset it leaves the parent's size in play too."""
+    loose = _declarations(style, keep_space=True)
+    sizes = [v for k, v in loose if k == "font-size"]
+    resets = [(k, v) for k, v in loose if k in ("font", "all")]
+    if not sizes and not resets:
+        return parent if default is None else default
+    readings = [_size_px(v.replace(" ", ""), parent, root) for v in sizes]
+    readings += [_font_px(v, parent, root) if k == "font" else parent for k, v in resets]
+    strict = _plain_declarations(style)
+    plain = [v for k, v in strict or [] if k == "font-size"]
+    if resets or strict is None or len(plain) != len(sizes) or not all(PLAIN_SIZE.fullmatch(v) for v in plain):
+        readings.append(parent)
+    px = min(readings)
+    return px if math.isfinite(px) else 0.0
+
+
+def _font_tag_px(size: str, parent: float) -> float:
+    """<font size>: 1 to 7, or + or - from 3, clamped as a browser does. One that can't be read is the parent's."""
+    m = re.match(r"\s*([+-]?)([0-9]+)", size or "")
+    if not m:
+        return parent
+    n = int(m.group(2)[:3])
+    n = 3 + n if m.group(1) == "+" else 3 - n if m.group(1) == "-" else n
+    return float(FONT_TAG_PX[min(max(n, 1), 7) - 1])
+
+
+BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr", "pre",
+         "section", "article", "header", "footer", "ul", "ol"}
+CELLS = {"td", "th"}
+SKIP = {"script", "style", "head", "title", "noscript", "template", "svg"}
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+        "param", "keygen", "basefont", "bgsound", "frame", "image"}
+# Elements whose end tag may be left out: an unclosed one doesn't make the tree deeper.
+OPTIONAL_END = {"p", "li", "dt", "dd", "td", "th", "tr", "tbody", "thead", "tfoot", "option", "optgroup",
+                "colgroup", "caption", "rb", "rt", "rtc", "rp", "html", "head", "body"}
+TAG = re.compile(r"<(/?)([a-zA-Z][^\s/>]*)")
+MAX_HTML = 500_000   # characters of HTML read (the worst nesting under PARSE_DEPTH takes about 2 s); Gmail
+# itself shows only about the first 100,000
+MAX_DEPTH = 400   # text nested deeper is left out: browsers flatten deep trees (Chromium past 512 elements)
+PARSE_DEPTH = 1000   # HTML nested deeper isn't parsed: html5lib's time grows with depth (20,000 deep took 17 s)
+
+
+def _rough_depth(markup: str) -> int:
+    """How deep the tags in markup nest, roughly: a cheap check before parsing."""
+    depth = top = 0
+    for m in TAG.finditer(markup):
+        name = m.group(2).lower()
+        if name in VOID or name in OPTIONAL_END:
+            continue
+        if m.group(1):
+            depth = max(0, depth - 1)
+        else:
+            depth += 1
+            top = max(top, depth)
+    return top
+
+
+def _shown_text(root) -> list[str]:
+    """The text a mail client shows from the tree html5lib built, in order. Iterative, so a deep tree can't run out
+    of stack: an exception here would lose the whole body."""
+    out: list[str] = []
+    root_px = ROOT_PX
+    # Work items: ("el", element, parent's font size, depth); ("text", text, font size); ("end", tag, font size,
+    # link), where link is an <a>'s (href, where its text starts in out).
+    work: list[tuple] = [("el", root, ROOT_PX, 0)]
+    while work:
+        item = work.pop()
+        if item[0] == "text":
+            if item[1] and item[2] >= TINY_PX:
+                out.append(item[1])
+            continue
+        if item[0] == "end":
+            _, tag, px, link = item
+            if link:
+                href, start = link
+                # The link's real target, so a "Sign in to your bank" that points somewhere else shows where it
+                # goes. A link too small to read shows it only when visible text inside it was shown.
+                shown = px >= TINY_PX or any(clean(s).strip() for s in out[start:])
+                if href and shown and re.match(r"(?i)(https?|mailto):", href.strip()):
+                    out.append(f" <{href.strip()}>")
+            if tag in BLOCK:
+                out.append("\n")
+            elif tag in CELLS:
+                out.append(" ")
+            continue
+        _, el, parent_px, depth = item
+        if not isinstance(el.tag, str):   # a comment: its tail is its parent's text, queued by the parent
+            continue
+        tag = el.tag.rsplit("}", 1)[-1]   # svg and math elements carry their namespace
+        style = el.get("style") or ""
+        px = font_size_px(style, parent_px, root_px,
+                          default=_font_tag_px(el.get("size"), parent_px) if tag == "font" else None)
+        if tag == "html":
+            root_px = px
         # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions.
-        hidden = (tag in self.SKIP or "hidden" in a or a.get("aria-hidden") == "true"
-                  or hidden_style(a.get("style") or ""))
-        if tag in self.VOID:
-            if hidden:   # a hidden image's alt text is hidden too
-                return
-        else:
-            self.open.append((tag, hidden))
-            if hidden:
-                self.skip += 1
-                return
-        if tag in self.BLOCK:
-            self.out.append("\n")
-        if tag == "li":
-            self.out.append("- ")
-        elif tag == "a":
-            self.links.append(dict(attrs).get("href"))
+        if (depth > MAX_DEPTH or tag in SKIP or el.get("hidden") is not None or el.get("aria-hidden") == "true"
+                or hidden_style(style, px)):
+            continue
+        if tag in BLOCK:
+            out.append("\n")
+        if tag == "li" and px >= TINY_PX:
+            out.append("- ")
         elif tag == "img":
-            alt = (dict(attrs).get("alt") or "").strip()
-            if alt and not self.skip:
-                self.out.append(f"[image: {alt}]")
-
-    FOREIGN = {"svg", "math"}   # the only elements where HTML honours a self-closing slash
-
-    def handle_startendtag(self, tag, attrs):
-        # HTML ignores the slash in <div style="display:none"/>: the div stays open and hides what follows, so it
-        # stays open here too. Closing it at once would show Claude what a mail client hides (security review,
-        # 2026-11-08). A void element (<br/>, <img/>) has no content either way.
-        self.handle_starttag(tag, attrs)
-        if tag in self.FOREIGN and self.open and self.open[-1][0] == tag:
-            _, hidden = self.open.pop()
-            if hidden:
-                self.skip = max(0, self.skip - 1)
-
-    def handle_endtag(self, tag):
-        if tag in self.VOID or not any(t == tag for t, _ in self.open):
-            return
-        while self.open:   # close everything left open inside it, as browsers do
-            t, hidden = self.open.pop()
-            if hidden:
-                self.skip = max(0, self.skip - 1)
-            if t == tag:
-                break
-        else:
-            return
-        if hidden:
-            return
-        if tag == "a" and self.links:
-            href = self.links.pop()
-            # The link's real target, so a "Sign in to your bank" that points somewhere else shows where it goes.
-            if href and not self.skip and re.match(r"(?i)(https?|mailto):", href.strip()):
-                self.out.append(f" <{href.strip()}>")
-        elif tag in self.BLOCK:
-            self.out.append("\n")
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.out.append(data)
+            alt = (el.get("alt") or "").strip()
+            if alt and px >= TINY_PX:
+                out.append(f"[image: {alt}]")
+        if tag in VOID:
+            continue
+        work.append(("end", tag, px, (el.get("href"), len(out)) if tag == "a" else None))
+        for child in reversed(el):
+            work.append(("text", child.tail, px))
+            work.append(("el", child, px, depth + 1))
+        work.append(("text", el.text, px))
+    return out
 
 
 def html_to_text(markup: str) -> str:
-    p = _Text()
+    markup = markup[:MAX_HTML]
+    if _rough_depth(markup) > PARSE_DEPTH:
+        return "[This message's HTML is nested too deeply to read here.]"
     try:
-        p.feed(markup)
-        p.close()
-    except Exception:   # malformed markup: fall back to the text with tags stripped
-        return html.unescape(re.sub(r"<[^>]*>", " ", markup))
-    text = "".join(p.out).replace("\xa0", " ")
+        out = _shown_text(html5lib.parse(markup, namespaceHTMLElements=False))
+    except Exception:   # say so, rather than show text that may have been hidden
+        return "[This message's HTML couldn't be read here.]"
+    text = "".join(out).replace("\xa0", " ")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
