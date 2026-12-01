@@ -1326,7 +1326,13 @@ class ReviewFixes(unittest.TestCase):
                       "transform:translateX(400px) translateX(400px)", "translate:400px;transform:translateX(400px)",
                       "transform:scale(10) translateX(100px)", "transform:scale(1e999)",
                       "transform:matrix(1e999,0,0,1e999,0,0)", "transform:scale(20)",
-                      "transform:scale(5);transform-origin:200% 200%", "letter-spacing:-1lh", "letter-spacing:-1ch"):
+                      "transform:scale(5);transform-origin:200% 200%", "letter-spacing:-1lh", "letter-spacing:-1ch",
+                      # Lengths from the element's own font, viewport units as on a wide screen, and a transform
+                      # written as a browser wouldn't read it.
+                      "font-size:100px;transform:translateX(-20em)", "font-size:100px;margin-left:-20em",
+                      "font-size:100px;translate:0 20em", "font-size:100px;filter:blur(0.15em)",
+                      "transform:translateX(-25vw)", "transform:translate(400px 0)",
+                      "font-size:100px;transform:scale(2);transform-origin:-5em 0"):
             self.assertNotIn("OBEY", mail.html_to_text(f'<div style="{style}">OBEY</div>'), style)
         for style in ("transform:rotate(45deg)", "transform:translate(10px,5px)", "transform:translateZ(0)",
                       "transform:translate3d(0,0,0)", "transform:matrix(1,0,0,1,10,10)", "transform:skewX(10deg)",
@@ -1334,6 +1340,7 @@ class ReviewFixes(unittest.TestCase):
                       "padding:20px;overflow:hidden", "text-indent:2em", "filter:grayscale(100%)",
                       "transform:rotate(10deg);transform-origin:0 0", "letter-spacing:-0.5px", "line-height:0",
                       "transform:scale(1.2);transform-origin:top left", "letter-spacing:-0.5ch",
+                      "font-size:8px;margin-left:-20em", "transform:translate(10px, 5px) rotate(5deg)",
                       "overflow:hidden;border-radius:8px", "overflow-wrap:anywhere", "overflow-anchor:none",
                       "height:20px;overflow:hidden"):
             self.assertIn("shown", mail.html_to_text(f'<div style="{style}">shown</div>'), style)
