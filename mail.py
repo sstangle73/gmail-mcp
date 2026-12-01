@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import contextvars
 import hashlib
 import itertools
 import math
@@ -209,6 +211,7 @@ MONO = 13 / 16
 TAG_SCALE = {"small": 1 / 1.2, "sub": 1 / 1.2, "sup": 1 / 1.2, "big": 1.2, "h1": 0.67, "h2": 1.5, "h3": 1.17,
              "h4": 1.0, "h5": 0.83, "h6": 0.67, "code": MONO, "kbd": MONO, "samp": MONO, "tt": MONO, "pre": MONO,
              "listing": MONO, "xmp": MONO, "plaintext": MONO, "rt": 0.5}
+TAG_MOST = {**TAG_SCALE, "h1": 2.0}   # the largest: an <h1> outside nested sections is 2em
 FONT_UNITS = {"em", "ex", "ch", "cap", "ic"}   # lengths measured from the element's own text (and lh, its lines)
 PLAIN_SIZE = re.compile(r"(?:(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:px|pt|rem)|" + "|".join(KEYWORD_PX)
                         + r")(?:\s*!\s*important)?")
@@ -265,6 +268,10 @@ def _css_without_comments(style: str) -> str:
     return "".join(out)
 
 
+def _css_unescape(text: str) -> str:
+    return CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), text)
+
+
 def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]:
     """An inline style's declarations as (property, value), lower case and without !important, read loosely so that
     whatever might hide text counts: comments and escapes are undone first (display:/**/none, n\\6f ne), and
@@ -272,10 +279,10 @@ def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]
     url() or after a backslash isn't a comment, so a style holding one is read with its comments left in as well."""
     readings = [_without_comments(style)]
     if "/*" in style:
-        readings += [style, _css_without_comments(style)]
+        readings += [style, _css_without_comments(style), _css_without_comments(_css_unescape(style))]
     decl: list[tuple[str, str]] = []
     for text in readings:
-        text = CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), text)
+        text = _css_unescape(text)
         for part in text.lower().split(";"):
             k, sep, v = part.partition(":")
             if sep:
@@ -684,9 +691,10 @@ def hidden_style(style: str, font_px: float = ROOT_PX, parent_box: tuple[bool, b
     return _style_effects(style, font_px, parent_box)[0]
 
 
-def _size_px(value: str, parent: float, root: float) -> float:
+def _size_px(value: str, parent: float, root: float, wide: bool = False) -> float:
     """One font-size value in CSS pixels. A value that can't be worked out here (calc(), var(), max(), a bare
-    number, a unit not listed) is 0, which fails closed."""
+    number, a unit not listed) is 0, which fails closed. Viewport units are as on a phone, or with wide as on a
+    wide screen, for the largest size an element may have."""
     if value in KEYWORD_PX:
         return KEYWORD_PX[value]
     if value in INHERITS:
@@ -698,12 +706,14 @@ def _size_px(value: str, parent: float, root: float) -> float:
     if not m or not math.isfinite(n) or n < 0:
         return 0.0
     unit = m.group(2)
+    if wide and unit in ("vw", "vh", "vmin", "vmax"):
+        return n * VIEWPORT_MOVE_PX
     if unit in LENGTH_PX:
         return n * LENGTH_PX[unit]
     return n * {"em": parent, "%": parent / 100, "ex": parent / 2, "ch": parent / 2, "rem": root}.get(unit, 0.0)
 
 
-def _font_px(value: str, parent: float, root: float) -> float:
+def _font_px(value: str, parent: float, root: float, wide: bool = False) -> float:
     """The size in a font shorthand (font: bold 12px/1.4 Arial): the first token with a unit, a size word, or a
     size/line-height pair; a bare number before it is a weight. None found is 0, which fails closed."""
     if value in INHERITS:
@@ -712,7 +722,7 @@ def _font_px(value: str, parent: float, root: float) -> float:
         head, slash, _ = token.partition("/")
         m = NUMBER.fullmatch(head)
         if slash or head in KEYWORD_PX or head in ("larger", "smaller") or (m and m.group(2)):
-            return _size_px(head, parent, root)
+            return _size_px(head, parent, root, wide)
     return 0.0
 
 
@@ -781,8 +791,8 @@ def font_size_most_px(style: str, parent: float, root: float = ROOT_PX, default:
     resets = [(k, v) for k, v in loose if k in ("font", "all")]
     readings = [ROOT_PX, parent if default is None else default]
     if sizes or resets:
-        readings = [ROOT_PX] + [_size_px(v.replace(" ", ""), parent, root) for v in sizes]
-        readings += [_font_px(v, parent, root) for k, v in resets if k == "font"]
+        readings = [ROOT_PX] + [_size_px(v.replace(" ", ""), parent, root, wide=True) for v in sizes]
+        readings += [_font_px(v, parent, root, wide=True) for k, v in resets if k == "font"]
         if not _sizes_settled(style, sizes, resets):
             readings += [parent, parent if default is None else default]
     px = max(readings)
@@ -819,6 +829,20 @@ MAX_DEPTH = 400   # text nested deeper is left out: browsers flatten deep trees 
 # elements, stray </p>, thousands of attributes in one tag). Processor time, so a small Lambda's share of a core
 # gives a large real email the same room as a laptop does.
 HTML_SECONDS = 4.0
+# And for every HTML part one tool call reads together (a thread, a message with several parts): a small Lambda's
+# share of a core makes 6 seconds of processor time about 40 of real time, inside its 60-second timeout.
+CALL_HTML_SECONDS = 6.0
+_CALL_DEADLINE: contextvars.ContextVar[float] = contextvars.ContextVar("html_call_deadline", default=math.inf)
+
+
+@contextlib.contextmanager
+def html_budget():
+    """One budget of processor time for the HTML parts read inside it: past it, each part is a note saying so."""
+    token = _CALL_DEADLINE.set(time.process_time() + CALL_HTML_SECONDS)
+    try:
+        yield
+    finally:
+        _CALL_DEADLINE.reset(token)
 MAX_STYLE = 10_000   # characters in one style attribute; a longer one is read as hiding
 
 
@@ -930,7 +954,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
     # font size); ("text", text,
     # font size); ("end", tag, font size, link), where link is an <a>'s (href, the count of shown pieces when it
     # opened).
-    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0, False, ROOT_PX)]
+    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0, False, ROOT_PX, False)]
     steps = 0
     while work:
         steps += 1
@@ -954,7 +978,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
             elif tag in CELLS:
                 emit(" ", False)
             continue
-        _, el, parent_px, parent_box, depth, fixed, parent_most = item
+        _, el, parent_px, parent_box, depth, fixed, parent_most, parent_display = item
         # A comment's tail is its parent's text, queued by the parent. An svg or math element carries its namespace
         # ({http://www.w3.org/2000/svg}svg): foreign content is left out whole. Any other tag is plain, braces and all.
         if not isinstance(el.tag, str) or el.tag.startswith("{"):
@@ -968,17 +992,20 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
         px = font_size_px(style, parent_px, root_px, default=default)
         most = font_size_most_px(style, parent_most, root_most,
                                  default=(_font_tag_px(el.get("size"), parent_most) if tag == "font" else
-                                          parent_most * TAG_SCALE[tag] if tag in TAG_SCALE else None))
+                                          parent_most * TAG_MOST[tag] if tag in TAG_MOST else None))
         if tag in ("html", "body"):   # Gmail drops the mail's own <html> and <body>, and their sizes with them
             px = min(px, parent_px)
         if depth == 0:   # so rem never measures larger than a browser's default either
             root_px, root_most = px, most
-        # A table, its rows and its cells grow to fit what's in them, as long as the style leaves them tables (no
-        # display, float or position, any of which can make one a block): a cell's width holds only in a table laid
-        # out fixed.
+        # A table, its rows and its cells grow to fit what's in them, as long as they stay tables: no display, float
+        # or position on them, and no display on their parent (a flex or grid parent makes its children blocks). A
+        # cell's width holds only in a table laid out fixed.
         if tag == "table":
             fixed = any(k == "table-layout" and v != "auto" for k, v in _declarations(style))
-        plain = tag in TABLE_PARTS and not any(k in ("display", "float", "position") for k, _ in _declarations(style))
+        decls = _declarations(style) if style else []
+        display = any(k == "display" for k, _ in decls)
+        plain = tag in TABLE_PARTS and not parent_display and not any(k in ("display", "float", "position")
+                                                                     for k, _ in decls)
         hidden, box = _style_effects(style, px, parent_box,
                                      grows=(plain, plain and (tag not in CELLS or not fixed)), move_px=most)
         # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions. A shadow
@@ -1008,7 +1035,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
         for child in reversed(children):
             if tails:
                 work.append(("text", child.tail, px))
-            work.append(("el", child, px, box, depth + 1, fixed, most))
+            work.append(("el", child, px, box, depth + 1, fixed, most, display))
         work.append(("text", text, px))
     return out
 
@@ -1023,7 +1050,7 @@ def html_to_text(markup: str) -> str:
     # Gmail puts mail into a standards-mode page, where a <table> closes an open <p>; without a doctype html5lib
     # parses in quirks mode, where it doesn't. A doctype in the mail itself comes second and is ignored.
     markup = markup[:MAX_HTML]
-    deadline = time.process_time() + HTML_SECONDS
+    deadline = min(time.process_time() + HTML_SECONDS, _CALL_DEADLINE.get())
     try:
         out = _read_html(markup, False, deadline)
         if "<noscript" in markup.lower():

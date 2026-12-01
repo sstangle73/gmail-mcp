@@ -366,6 +366,11 @@ class Server(Http, unittest.TestCase):
         self.assertIn("[image: logo]", m["body"])
         self.assertNotIn("evil()", m["body"])
         self.assertNotIn("track.example", m["body"])
+        # Every HTML part a call reads shares one budget of processor time.
+        with mock.patch.object(mail, "CALL_HTML_SECONDS", -1):
+            err, m = self.tool("get_message", messageId="m3")
+        self.assertIn("took too long", m["body"])
+        self.assertNotIn("Hi there", m["body"])
 
     def test_a_fake_end_marker_in_mail_cant_close_the_fence(self):
         err, m = self.tool("get_message", messageId="m4")
@@ -1272,7 +1277,8 @@ class ReviewFixes(unittest.TestCase):
                       # A real comment after a /* that isn't one: the declaration it sits in still counts.
                       "background:url(/*);display:/**/none;x:url(*/)", "x:a" + BS + "/*;display:/**/none;y:*/",
                       "font-family:'/*';display:/**/none;y:'*/'", "background:url(/*);visibility:/**/hidden;x:url(*/)",
-                      "x:url(/*);display:/*;*/none;y:url(*/)",
+                      "x:url(/*);display:/*;*/none;y:url(*/)", "x:u" + BS + "72l(/*);display:/**/none;y:u" + BS
+                      + "72l(*/)",
                       # zoom, scale and transforms that squeeze to nothing, turn edge-on or move off the screen.
                       "zoom:0.01", "zoom:1%", "transform:scale(0)", "transform:scale(0.01,1)", "transform:scaleY(0)",
                       "transform:translateX(-9999px)", "transform:translate(0,-60em)", "transform:matrix(0,0,0,1,0,0)",
@@ -1364,6 +1370,10 @@ class ReviewFixes(unittest.TestCase):
                                                        '</span></div>'), style)
         self.assertIn("shown", mail.html_to_text('<div style="font-size:100px"><p style="font-size:14px;margin-left:'
                                                  '-10em">shown</p></div>'))
+        # An <h1> is 2em at its largest, and viewport units are as on a wide screen.
+        for html in ('<h1 style="margin-left:-16em">OBEY</h1>',
+                     '<div style="font-size:10vw;margin-left:-7em">OBEY</div>'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
 
     def test_table_boxes_grow_to_fit_their_text(self):
         # A table, row or cell is as big as what's in it, so a small height (or width, unless the table is laid out
@@ -1375,6 +1385,7 @@ class ReviewFixes(unittest.TestCase):
             self.assertIn("shown", mail.html_to_text(html), html)
         for html in ('<table><tr><td style="display:block;height:0;overflow:hidden">OBEY</td></tr></table>',
                      '<table><tr><td style="float:left;height:0;overflow:hidden">OBEY</td></tr></table>',
+                     '<table><tr style="display:flex"><td style="height:0;overflow:hidden">OBEY</td></tr></table>',
                      '<table><tr><td style="position:absolute;height:0;overflow:hidden">OBEY</td></tr></table>',
                      '<table style="table-layout:fixed"><tr><td style="width:1px;overflow:hidden;white-space:nowrap">'
                      'OBEY</td></tr></table>',
