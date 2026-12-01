@@ -1345,6 +1345,19 @@ class ReviewFixes(unittest.TestCase):
                       "height:20px;overflow:hidden"):
             self.assertIn("shown", mail.html_to_text(f'<div style="{style}">shown</div>'), style)
 
+    def test_moves_in_em_are_measured_from_the_largest_font_size(self):
+        # Tiny text uses the smallest size an element may have, moves the largest: a size a browser takes over a
+        # smaller one can't make a move look short.
+        for html in ('<div style="font-size:0;font-size:100px;margin-left:-20em"><span style="font-size:14px">OBEY'
+                     '</span></div>',
+                     '<div style="font-size:16px\\9;font-size:100px;transform:translateX(-20em)">'
+                     '<span style="font-size:14px">OBEY</span></div>',
+                     '<div style="font-size:100px"><div style="font-size:50%;font-size:1em;translate:-6em">'
+                     '<span style="font-size:14px">OBEY</span></div></div>'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
+        self.assertIn("shown", mail.html_to_text('<div style="font-size:100px"><p style="font-size:14px;margin-left:'
+                                                 '-10em">shown</p></div>'))
+
     def test_table_boxes_grow_to_fit_their_text(self):
         # A table, row or cell is as big as what's in it, so a small height (or width, unless the table is laid out
         # fixed) squeezes nothing; a cell made a block keeps its size.

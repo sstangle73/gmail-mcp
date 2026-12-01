@@ -325,9 +325,13 @@ def _plain_declarations(style: str) -> list[tuple[str, str]] | None:
 
 
 def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
-                   grows: tuple[bool, bool] = (False, False)) -> tuple[bool, tuple[bool, bool]]:
+                   grows: tuple[bool, bool] = (False, False),
+                   move_px: float | None = None) -> tuple[bool, tuple[bool, bool]]:
     """Whether an inline style hides its element's text and everything inside it, and whether the element's box has
-    no height and no width (for children sized in % of it). See hidden_style()."""
+    no height and no width (for children sized in % of it). See hidden_style(). font_px is the smallest font size
+    the element may have, for text too small to read; move_px the largest (font_size_most_px()), for moves and
+    blurs measured in em, which err large."""
+    move_px = max(font_px, ROOT_PX) if move_px is None else move_px
     # Every declaration counts, not only the last of each property: a browser skips a value it can't read, so
     # display:none;display:junk still hides. Reading any hiding declaration as hiding fails closed (security scan,
     # 2026-11-08); the cost is that display:none;display:block hides text the user would see.
@@ -387,15 +391,15 @@ def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
         tokens = v.split()
         # Moved off the screen: an offset either way, a margin up or left, text pushed out of a box that clips it.
         if (k in ("left", "top", "right", "bottom", "inset", "text-indent") or k.startswith("inset-")) and any(
-                _far(t, font_px) for t in tokens):
+                _far(t, move_px) for t in tokens):
             hidden = True
-        if (k == "margin" or k.startswith("margin-")) and any(_far(t, font_px, both_ways=False) for t in tokens):
+        if (k == "margin" or k.startswith("margin-")) and any(_far(t, move_px, both_ways=False) for t in tokens):
             hidden = True
-        if squeezed and (k == "padding" or k.startswith("padding-")) and any(_far(t, font_px) for t in tokens):
+        if squeezed and (k == "padding" or k.startswith("padding-")) and any(_far(t, move_px) for t in tokens):
             hidden = True
-        if (k == "filter" and _filter_hides(v, font_px)) or (k in ("offset", "offset-path") and v not in CSS_WIDE):
+        if (k == "filter" and _filter_hides(v, move_px)) or (k in ("offset", "offset-path") and v not in CSS_WIDE):
             hidden = True
-    if _transforms_hide(spaced, font_px):
+    if _transforms_hide(spaced, move_px):
         hidden = True
     return hidden, (zero[0], zero[1])
 
@@ -749,15 +753,38 @@ def font_size_px(style: str, parent: float, root: float = ROOT_PX, default: floa
         return parent if default is None else default
     readings = [_size_px(v.replace(" ", ""), parent, root) for v in sizes]
     readings += [_font_px(v, parent, root) if k == "font" else fallback for k, v in resets]
-    strict = _plain_declarations(style)
-    plain = [v for k, v in strict or [] if k == "font-size"]
-    fonts = [v for k, v in strict or [] if k == "font"]
-    if (strict is None or any(k == "all" for k, _ in resets) or len(plain) != len(sizes)
-            or len(fonts) != len(resets) or not all(PLAIN_SIZE.fullmatch(v) for v in plain)
-            or not all(_plain_font(v) for v in fonts)):
+    if not _sizes_settled(style, sizes, resets):
         readings.append(fallback)
     px = min(readings)
     return px if math.isfinite(px) else 0.0
+
+
+def _sizes_settled(style: str, sizes: list[str], resets: list[tuple[str, str]]) -> bool:
+    """Whether a strict reading of the whole style agrees on every font size in it, each a plain one, so a browser
+    takes the last of them and nothing else."""
+    strict = _plain_declarations(style)
+    plain = [v for k, v in strict or [] if k == "font-size"]
+    fonts = [v for k, v in strict or [] if k == "font"]
+    return not (strict is None or any(k == "all" for k, _ in resets) or len(plain) != len(sizes)
+                or len(fonts) != len(resets) or not all(PLAIN_SIZE.fullmatch(v) for v in plain)
+                or not all(_plain_font(v) for v in fonts))
+
+
+def font_size_most_px(style: str, parent: float, root: float = ROOT_PX, default: float | None = None) -> float:
+    """The largest font size an element's inline style may give it, for measuring moves and blurs in em: every
+    reading of every declaration, and the parent's and the tag's size unless a strict reading settles it; never under
+    a browser's default. parent and root are the largest they may be too."""
+    loose = _declarations(style, keep_space=True)
+    sizes = [v for k, v in loose if k == "font-size"]
+    resets = [(k, v) for k, v in loose if k in ("font", "all")]
+    readings = [ROOT_PX, parent if default is None else default]
+    if sizes or resets:
+        readings = [ROOT_PX] + [_size_px(v.replace(" ", ""), parent, root) for v in sizes]
+        readings += [_font_px(v, parent, root) for k, v in resets if k == "font"]
+        if not _sizes_settled(style, sizes, resets):
+            readings += [parent, parent if default is None else default]
+    px = max(readings)
+    return px if math.isfinite(px) else 1e9
 
 
 def _font_tag_px(size: str | None, parent: float) -> float:
@@ -896,11 +923,12 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
         out.append(piece)
         if visible and clean(piece).strip():
             shown[0] += 1
-    root_px = ROOT_PX
-    # Work items: ("el", element, parent's font size, parent's box, depth, in a fixed-layout table); ("text", text,
+    root_px = root_most = ROOT_PX
+    # Work items: ("el", element, parent's font size, parent's box, depth, in a fixed-layout table, parent's largest
+    # font size); ("text", text,
     # font size); ("end", tag, font size, link), where link is an <a>'s (href, the count of shown pieces when it
     # opened).
-    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0, False)]
+    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0, False, ROOT_PX)]
     steps = 0
     while work:
         steps += 1
@@ -924,7 +952,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
             elif tag in CELLS:
                 emit(" ", False)
             continue
-        _, el, parent_px, parent_box, depth, fixed = item
+        _, el, parent_px, parent_box, depth, fixed, parent_most = item
         # A comment's tail is its parent's text, queued by the parent. An svg or math element carries its namespace
         # ({http://www.w3.org/2000/svg}svg): foreign content is left out whole. Any other tag is plain, braces and all.
         if not isinstance(el.tag, str) or el.tag.startswith("{"):
@@ -936,10 +964,13 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
         default = (_font_tag_px(el.get("size"), parent_px) if tag == "font"
                    else parent_px * TAG_SCALE[tag] if tag in TAG_SCALE else None)
         px = font_size_px(style, parent_px, root_px, default=default)
+        most = font_size_most_px(style, parent_most, root_most,
+                                 default=(_font_tag_px(el.get("size"), parent_most) if tag == "font" else
+                                          parent_most * TAG_SCALE[tag] if tag in TAG_SCALE else None))
         if tag in ("html", "body"):   # Gmail drops the mail's own <html> and <body>, and their sizes with them
             px = min(px, parent_px)
         if depth == 0:   # so rem never measures larger than a browser's default either
-            root_px = px
+            root_px, root_most = px, most
         # A table, its rows and its cells grow to fit what's in them, as long as the style leaves them tables (no
         # display, float or position, any of which can make one a block): a cell's width holds only in a table laid
         # out fixed.
@@ -947,7 +978,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
             fixed = any(k == "table-layout" and v != "auto" for k, v in _declarations(style))
         plain = tag in TABLE_PARTS and not any(k in ("display", "float", "position") for k, _ in _declarations(style))
         hidden, box = _style_effects(style, px, parent_box,
-                                     grows=(plain, plain and (tag not in CELLS or not fixed)))
+                                     grows=(plain, plain and (tag not in CELLS or not fixed)), move_px=most)
         # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions. A shadow
         # root (<template shadowrootmode>) replaces what its host shows.
         if (hidden or depth > MAX_DEPTH or tag in SKIP or el.get("hidden") is not None
@@ -975,7 +1006,7 @@ def _shown_text(root, deadline: float = math.inf) -> list[str]:
         for child in reversed(children):
             if tails:
                 work.append(("text", child.tail, px))
-            work.append(("el", child, px, box, depth + 1, fixed))
+            work.append(("el", child, px, box, depth + 1, fixed, most))
         work.append(("text", text, px))
     return out
 
