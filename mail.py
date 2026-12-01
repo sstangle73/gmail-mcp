@@ -14,6 +14,7 @@ import math
 import re
 import time
 import unicodedata
+from collections import Counter
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -21,6 +22,8 @@ from email.utils import getaddresses
 from typing import Any
 
 import html5lib
+import html5lib._tokenizer
+import html5lib.html5parser
 
 # Cleaning text: the same rules as telegram-mcp's server.clean().
 VARIATION_SELECTOR = re.compile("[\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
@@ -171,6 +174,29 @@ LENGTH_PX = {"px": 1, "pt": 4 / 3, "pc": 16, "in": 96, "cm": 96 / 2.54, "mm": 96
 KEYWORD_PX = {"xx-small": 9, "x-small": 10, "small": 13, "medium": 16, "large": 18, "x-large": 24, "xx-large": 32,
               "xxx-large": 48, "initial": 16}
 INHERITS = {"inherit", "unset", "revert", "revert-layer"}
+CSS_WIDE = {"none", "inherit", "initial", "unset", "revert", "revert-layer"}
+VENDOR = re.compile(r"-(?:webkit|moz|ms|o)-")   # Blink reads -webkit-transform as transform, and so on
+FAR_PX = 500   # moved this far, in CSS pixels, an element is off the screen
+ANGLE_DEG = {"deg": 1.0, "grad": 0.9, "rad": 180 / math.pi, "turn": 360.0}
+# A CSS function call: from the start of its name only, so a long run of letters is scanned once, not once per
+# letter (a regex took minutes on transform:aaaa…; review, 2026-11-30).
+CSS_CALL = re.compile(r"(?<![a-z0-9-])([a-z0-9-]++)\(([^()]*+)\)")
+UNQUOTED_URL = re.compile(r"url\([ \t\r\n\f]*+(?![\"'])")   # its contents are one token: a /* there isn't a comment
+OVERFLOW = {"overflow", "overflow-x", "overflow-y", "overflow-block", "overflow-inline"}
+TRANSFORM_FUNCTIONS = {"translate", "translatex", "translatey", "translatez", "translate3d", "scale", "scalex",
+                       "scaley", "scalez", "scale3d", "rotate", "rotatez", "rotatex", "rotatey", "rotate3d", "skew",
+                       "skewx", "skewy", "matrix", "matrix3d", "perspective"}
+# The font shorthand, strictly: a browser drops one that isn't valid, size and all.
+_FONT_WORD = (r"(?:normal|italic|oblique|small-caps|bold|bolder|lighter|(?:(?:ultra|extra|semi)-)?(?:condensed"
+              r"|expanded)|[0-9]+(?:[.][0-9]+)?)")
+_FONT_SIZE = (r"(?:(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:px|pt|rem)|xx-small|x-small|small|medium|large|x-large"
+              r"|xx-large|xxx-large)")
+_LINE_HEIGHT = r"(?:normal|(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:px|pt|pc|in|cm|mm|q|em|rem|ex|ch|vw|vh|vmin|vmax|%)?)"
+_FAMILY = r"(?:\"[^\"\r\n\f]*\"|'[^'\r\n\f]*'|-?[a-z_][a-z0-9_-]*(?:\s+-?[a-z_][a-z0-9_-]*)*)"
+PLAIN_FONT = re.compile(rf"((?:{_FONT_WORD}\s+){{0,4}}){_FONT_SIZE}(?:\s*/\s*{_LINE_HEIGHT})?\s+"
+                        rf"({_FAMILY}(?:\s*,\s*{_FAMILY})*)")
+FONT_WORD_KIND = {"italic": "style", "oblique": "style", "small-caps": "variant", "bold": "weight",
+                  "bolder": "weight", "lighter": "weight"}
 FONT_TAG_PX = (10, 13, 16, 18, 24, 32, 48)   # <font size="1"> to "7"
 # Browsers' own sizes for these tags, as a share of the parent's: h1 at its smallest (inside nested sections), and
 # monospace text at a browser's 13 px to 16.
@@ -204,6 +230,35 @@ def _without_comments(style: str) -> str:
     return "".join(out)
 
 
+def _css_without_comments(style: str) -> str:
+    """style with its comments taken out as a browser's tokenizer finds them: not inside a string, an unquoted url()
+    or after a backslash; an unclosed one runs to the end. In one pass."""
+    out, i, n, low = [], 0, len(style), style.lower()
+    while i < n:
+        ch = style[i]
+        if ch == "\\":
+            out.append(style[i:i + 2])
+            i += 2
+        elif ch in "\"'":
+            j = i + 1
+            while j < n and style[j] != ch and style[j] not in "\r\n\f":
+                j += 2 if style[j] == "\\" else 1
+            out.append(style[i:j + 1])
+            i = j + 1
+        elif UNQUOTED_URL.match(low, i):
+            j = style.find(")", i)
+            j = n if j < 0 else j + 1
+            out.append(style[i:j])
+            i = j
+        elif style.startswith("/*", i):
+            k = style.find("*/", i + 2)
+            i = n if k < 0 else k + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]:
     """An inline style's declarations as (property, value), lower case and without !important, read loosely so that
     whatever might hide text counts: comments and escapes are undone first (display:/**/none, n\\6f ne), and
@@ -211,7 +266,7 @@ def _declarations(style: str, keep_space: bool = False) -> list[tuple[str, str]]
     url() or after a backslash isn't a comment, so a style holding one is read with its comments left in as well."""
     readings = [_without_comments(style)]
     if "/*" in style:
-        readings.append(style)
+        readings += [style, _css_without_comments(style)]
     decl: list[tuple[str, str]] = []
     for text in readings:
         text = CSS_ESCAPE.sub(lambda m: chr(min(int(m.group(1), 16), 0x10FFFF)) if m.group(1) else m.group(2), text)
@@ -263,18 +318,26 @@ def _plain_declarations(style: str) -> list[tuple[str, str]] | None:
     return out
 
 
-def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool]) -> tuple[bool, tuple[bool, bool]]:
+def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool],
+                   grows: tuple[bool, bool] = (False, False)) -> tuple[bool, tuple[bool, bool]]:
     """Whether an inline style hides its element's text and everything inside it, and whether the element's box has
     no height and no width (for children sized in % of it). See hidden_style()."""
     # Every declaration counts, not only the last of each property: a browser skips a value it can't read, so
     # display:none;display:junk still hides. Reading any hiding declaration as hiding fails closed (security scan,
     # 2026-11-08); the cost is that display:none;display:block hides text the user would see.
-    spaced = _declarations(style, keep_space=True)
+    spaced = [(VENDOR.sub("", k, count=1) if k.startswith("-") else k, v)
+              for k, v in _declarations(style, keep_space=True)]
     decl = [(k, v.replace(" ", "")) for k, v in spaced]
-    squeezed = any(k == "overflow" and v.startswith(("hidden", "clip")) for k, v in decl)
+    # Clipped: any overflow but visible on either axis (auto and scroll clip too), or paint containment. Table boxes
+    # grow to fit what's in them (grows), so a small size there squeezes nothing.
+    squeezed = any((k in OVERFLOW and v.replace("visible", "") not in ("", "initial", "unset", "revert",
+                                                                       "revert-layer"))
+                   or (k == "contain" and any(w in v for w in ("paint", "strict", "content"))) for k, v in decl)
     no_lines = font_px < TINY_PX or any(k == "line-height" and (n := _css_number(v)) is not None and n[0] <= 0
                                         for k, v in decl)
     zero = [False, False]   # height, width
+    if any(k in ("contain", "container-type") and ("strict" in v or "size" in v) for k, v in decl):
+        zero = [True, True]   # size containment: sized as if empty
     hidden = False
     for k, v in decl:
         n = _css_number(v)
@@ -289,25 +352,150 @@ def _style_effects(style: str, font_px: float, parent_box: tuple[bool, bool]) ->
                 hidden = True   # read as hiding even without overflow:hidden, as before
             # A box too small to read in: under 3 px, or measured from text too small to read or lines of no
             # height, or a % of a parent of no size.
-            if (n[0] <= 0 or ((px := _length_px(n, font_px)) is not None and px < TINY_PX)
+            if not grows[axis] and (
+                    n[0] <= 0 or ((px := _length_px(n, font_px)) is not None and px < TINY_PX)
                     or (n[1] in FONT_UNITS and font_px < TINY_PX) or (n[1] == "lh" and no_lines)
                     or (n[1] == "%" and parent_box[axis])):
                 zero[axis] = True
-        if k in ("left", "top", "right", "text-indent", "margin-left", "margin-top") and n is not None and (
-                n[1] == "?" or n[0] * PX.get(n[1], 1) <= -500 or (n[1] == "%" and n[0] <= -50)
-                or (n[0] < 0 and n[1] not in PX and n[1] != "%")):   # a unit not listed fails closed
-            hidden = True
         if k == "zoom" and n is not None and n[0] < (5 if n[1] == "%" else 0.05):
             hidden = True
+        if (k == "content-visibility" and v.startswith("hidden")) or (k == "text-security" and v not in CSS_WIDE):
+            hidden = True
+        if k in ("mask", "mask-image") and v not in CSS_WIDE:
+            hidden = True
+        if k == "font-size-adjust" and (m := NUMBER.search(v)) and float(m.group(1)) < 0.2:
+            hidden = True
+        if k in ("letter-spacing", "word-spacing") and n is not None and (
+                n[1] == "?" or (_length_px(n, font_px) or 0) <= -font_px * (0.4 if k == "letter-spacing" else 1)):
+            hidden = True   # glyphs or words piled onto each other
         # Clipping that leaves anything at all to see is rare in mail: any clip but auto or none reads as hiding.
         if (k == "clip" and v not in ("auto", "inherit", "initial", "unset")) or (
                 k == "clip-path" and v not in ("none", "inherit", "initial", "unset")):
             hidden = True
-    if squeezed and (zero[0] or zero[1]):
+    # Lines of no height in a box that clips them: the box is as tall as its lines.
+    lines_px = [_line_px(v, font_px) for k, v in decl if k == "line-height"]
+    if squeezed and (zero[0] or zero[1] or (font_px >= TINY_PX and any(lp < TINY_PX for lp in lines_px))):
         hidden = True
-    if any((k == "scale" and _scale_hides(v)) or (k == "transform" and _transform_hides(v)) for k, v in spaced):
+    for k, v in spaced:
+        tokens = v.split()
+        # Moved off the screen: an offset either way, a margin up or left, text pushed out of a box that clips it.
+        if (k in ("left", "top", "right", "bottom", "inset", "text-indent") or k.startswith("inset-")) and any(
+                _far(t) for t in tokens):
+            hidden = True
+        if (k == "margin" or k.startswith("margin-")) and any(_far(t, both_ways=False) for t in tokens):
+            hidden = True
+        if squeezed and (k == "padding" or k.startswith("padding-")) and any(_far(t) for t in tokens):
+            hidden = True
+        if ((k == "scale" and _scale_hides(v)) or (k == "transform" and _transform_hides(v))
+                or (k == "translate" and v not in CSS_WIDE and (len(tokens) > 3 or any(
+                    _shift_hides(t, z=i == 2) for i, t in enumerate(tokens))))
+                or (k == "rotate" and _rotate_hides(v)) or (k == "filter" and _filter_hides(v))
+                or (k in ("offset", "offset-path") and v not in CSS_WIDE)):
+            hidden = True
+    # A rotation or scale about a far-off point moves the element as far.
+    if any(k in ("transform", "rotate", "scale", "translate") and v not in CSS_WIDE for k, v in spaced) and any(
+            k == "transform-origin" and _origin_far(v) for k, v in spaced):
         hidden = True
     return hidden, (zero[0], zero[1])
+
+
+def _line_px(value: str, font_px: float) -> float:
+    """A line-height in CSS pixels; normal and keywords are the font's own, and one that can't be worked out here
+    is 0, which fails closed."""
+    n = _css_number(value)
+    if n is None:
+        return font_px * 1.2
+    if n[1] == "?" or n[0] < 0:
+        return 0.0
+    if n[1] in ("", "%"):
+        return n[0] * font_px / (100 if n[1] == "%" else 1)
+    length = _length_px(n, font_px)
+    return 0.0 if length is None else length
+
+
+def _far(token: str, both_ways: bool = True) -> bool:
+    """Whether one offset moves its element off the screen: 500 px or more up or left (or down or right too, with
+    both_ways), or half its box or more back. One that can't be worked out here (calc(), var(), a unit not listed)
+    fails closed; a keyword such as auto moves nothing."""
+    n = _css_number(token)
+    if n is None:
+        return False
+    value, unit = n
+    if unit == "?":
+        return True
+    if unit == "%":
+        return value <= -50 or (both_ways and value >= 100)
+    if unit not in PX:
+        return value < 0 or (both_ways and value != 0)
+    px = value * PX[unit]
+    return px <= -FAR_PX or (both_ways and px >= FAR_PX)
+
+
+def _shift_hides(token: str, z: bool = False) -> bool:
+    """Whether one translate length moves its element off the screen. Any shift towards or away from the reader
+    (z) can put it behind them under a perspective, so that fails closed."""
+    n = _css_number(token)
+    if n is None or n[1] == "?":
+        return True
+    return n[0] != 0 if z else _far(token)
+
+
+def _angle_deg(token: str) -> float | None:
+    """An angle in degrees, or None when it isn't one."""
+    n = _css_number(token)
+    if n is None or n[1] == "?" or (n[1] == "" and n[0] != 0) or (n[1] and n[1] not in ANGLE_DEG):
+        return None
+    return n[0] * ANGLE_DEG.get(n[1], 0.0)
+
+
+def _rotate_hides(value: str) -> bool:
+    """Whether a rotate property turns its element edge-on: any rotation but a flat one (an angle, or z and an
+    angle) fails closed."""
+    if value in CSS_WIDE:
+        return False
+    parts = value.split()
+    if len(parts) == 2 and parts[0] == "z":
+        parts = parts[1:]
+    return len(parts) != 1 or _angle_deg(parts[0]) is None
+
+
+def _origin_far(value: str) -> bool:
+    """Whether a transform-origin sits far enough off the element that turning or scaling about it moves the
+    element off the screen."""
+    for t in value.split():
+        if t in ("left", "right", "top", "bottom", "center") or t in CSS_WIDE:
+            continue
+        n = _css_number(t)
+        if n is None or n[1] == "?":
+            return True
+        if n[1] == "%":
+            if not -100 <= n[0] <= 200:
+                return True
+        elif n[1] not in PX or abs(n[0] * PX[n[1]]) >= FAR_PX:
+            return True
+    return False
+
+
+def _filter_hides(value: str) -> bool:
+    """Whether a filter makes its element's text unreadable: transparent, blurred, or flattened into one shade.
+    A filter that can't be worked out here (url(), a function not listed) fails closed."""
+    if value in CSS_WIDE:
+        return False
+    calls = CSS_CALL.findall(value)
+    if not calls or CSS_CALL.sub("", value).strip():
+        return True
+    for fn, arg in calls:
+        if fn in ("grayscale", "sepia", "saturate", "hue-rotate", "invert"):
+            continue
+        n = _css_number(arg.strip()) if arg.strip() else (1.0, "")
+        if fn not in ("opacity", "contrast", "brightness", "blur") or n is None or n[1] == "?":
+            return True
+        amount = n[0] / 100 if n[1] == "%" else n[0]
+        if (fn == "opacity" and amount < 0.05) or (fn in ("contrast", "brightness") and not 0.2 <= amount <= 5):
+            return True
+        if fn == "blur" and (n[1] not in PX or n[0] * PX[n[1]] >= TINY_PX):
+            return True
+    return False
 
 
 def _length_px(n: tuple[float, str], font_px: float) -> float | None:
@@ -330,28 +518,54 @@ def _scale_hides(value: str) -> bool:
 
 def _transform_hides(value: str) -> bool:
     """Whether a transform squeezes its element to nothing, turns it edge-on, or moves it off the screen: a scale
-    or matrix to (near) nothing, any 3D rotation, a translate of 500 px or more up or left. A function that can't be
-    worked out here (calc(), var()) fails closed."""
-    if value in ("none", "inherit", "initial", "unset", "revert", "revert-layer"):
+    or matrix to (near) nothing, a skew of (near) a right angle, any 3D rotation or shift towards the reader, or a
+    move of 500 px or more. A function not listed, or one that can't be worked out here (calc(), var()), fails
+    closed."""
+    if value in CSS_WIDE:
         return False
-    for fn, args in re.findall(r"([a-z0-9-]+)\(([^()]*)\)", value):
-        nums = [_css_number(a.strip()) for a in re.split(r"[\s,]+", args.strip()) if a.strip()]
-        if fn in ("calc", "var", "min", "max", "clamp", "env", "attr") or any(n is None or n[1] == "?"
-                                                                              for n in nums):
+    calls = CSS_CALL.findall(value)
+    if not calls or CSS_CALL.sub("", value).strip():
+        return True   # something besides a list of functions: nested calc(), var() and the like
+    for fn, args in calls:
+        parts = [a for a in re.split(r"[\s,]+", args.strip()) if a]
+        if fn not in TRANSFORM_FUNCTIONS or fn in ("rotatex", "rotatey", "rotate3d") or not parts:
+            return True
+        if fn in ("rotate", "rotatez"):
+            if len(parts) != 1 or _angle_deg(parts[0]) is None:
+                return True
+            continue
+        if fn.startswith("skew"):
+            if len(parts) > 2 or any((d := _angle_deg(p)) is None or 85 <= d % 180 <= 95 for p in parts):
+                return True
+            continue
+        if fn == "perspective":
+            continue
+        nums = [_css_number(p) for p in parts]
+        if any(n is None or n[1] == "?" for n in nums):
+            return True
+        if fn.startswith("translate"):
+            axes = {"translatex": "x", "translatey": "y", "translatez": "z"}.get(fn, "xyz")
+            if len(parts) > len(axes) or (fn == "translate" and len(parts) > 2) or any(
+                    _shift_hides(p, z=axis == "z") for p, axis in zip(parts, axes)):
+                return True
+            continue
+        if fn.startswith("scale"):
+            if any(n[1] not in ("", "%") or abs(n[0]) < (5 if n[1] == "%" else 0.05) for n in nums):
+                return True
+            continue
+        if any(n[1] for n in nums):
             return True
         vals = [n[0] for n in nums]
-        if fn.startswith("scale") and any(abs(v) < (5 if n[1] == "%" else 0.05) for v, n in zip(vals, nums)):
+        if fn == "matrix3d":
+            # Only a flat one, the same as a matrix(): anything else tilts, projects or rescales it.
+            if len(vals) != 16 or any(vals[i] for i in (2, 3, 6, 7, 8, 9, 11, 14)) or vals[10] != 1 or vals[15] != 1:
+                return True
+            vals = [vals[0], vals[1], vals[4], vals[5], vals[12], vals[13]]
+        if len(vals) != 6:
             return True
-        if fn == "matrix" and len(vals) >= 4 and (abs(vals[0]) + abs(vals[1]) < 0.05
-                                                  or abs(vals[2]) + abs(vals[3]) < 0.05):
-            return True
-        if fn == "matrix3d" and (len(vals) < 16 or sum(map(abs, vals[0:3])) < 0.05
-                                 or sum(map(abs, vals[4:7])) < 0.05):
-            return True
-        if fn in ("rotatex", "rotatey", "rotate3d"):
-            return True
-        if fn.startswith("translate") and any(n[0] * PX.get(n[1], 1) <= -500 or (n[1] == "%" and n[0] <= -50)
-                                              for n in nums):
+        a, b, c, d, e, f = vals
+        # Squeezed to a line: its narrower side under 5% of its size, or moved off the screen.
+        if abs(a * d - b * c) <= 0.05 * math.hypot(a, b, c, d) or abs(e) >= FAR_PX or abs(f) >= FAR_PX:
             return True
     return False
 
@@ -399,13 +613,23 @@ def _font_px(value: str, parent: float, root: float) -> float:
 
 
 def _plain_font(value: str) -> bool:
-    """Whether a font shorthand, read strictly, gives a plain size (font: bold 14px/20px Arial)."""
-    for token in re.sub(r"\s*!\s*important$", "", value).split():
-        head, slash, _ = token.partition("/")
-        m = NUMBER.fullmatch(head)
-        if slash or head in KEYWORD_PX or head in ("larger", "smaller") or (m and m.group(2)):
-            return bool(PLAIN_SIZE.fullmatch(head))
-    return False
+    """Whether a font shorthand, read strictly, is one a browser takes and gives a plain size (font: bold
+    14px/20px Arial): style, variant, weight and stretch at most once each, a size, a line-height, and a list of
+    families. One a browser would drop (font: 14px, with no family) can't lift text."""
+    m = PLAIN_FONT.fullmatch(re.sub(r"\s*!\s*important$", "", value).strip())
+    if not m:
+        return False
+    kinds = []
+    for word in m.group(1).split():
+        if word[0].isdigit():
+            if not 1 <= float(word) <= 1000:
+                return False
+            kinds.append("weight")
+        elif word != "normal":
+            kinds.append(FONT_WORD_KIND.get(word, "stretch"))
+    families = re.findall(_FAMILY, m.group(2))
+    return len(kinds) == len(set(kinds)) and not any(
+        word in CSS_WIDE | {"default"} for fam in families if fam[0] not in "'\"" for word in fam.split())
 
 
 def font_size_px(style: str, parent: float, root: float = ROOT_PX, default: float | None = None) -> float:
@@ -452,25 +676,31 @@ def _font_tag_px(size: str | None, parent: float) -> float:
 BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr", "pre", "search",
          "dialog", "section", "article", "header", "footer", "ul", "ol"}
 CELLS = {"td", "th"}
+TABLE_PARTS = {"table", "thead", "tbody", "tfoot", "tr", "td", "th"}
 # Never shown, or shown only as a fallback a mail client doesn't reach: a dropdown and its options, frames, ruby's
 # fallback brackets, a meter's or progress bar's. (Gmail turns <video> and <audio> into <u>, so their fallback
 # content shows, and is read.)
 SKIP = {"script", "style", "head", "title", "noscript", "template", "svg", "select", "datalist", "option",
         "optgroup", "noembed", "noframes", "iframe", "fencedframe", "canvas", "object", "applet", "rp", "frameset",
-        "meter", "progress"}
+        "meter", "progress", "video", "audio"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
         "param", "keygen", "basefont", "bgsound", "frame", "image"}
 MAX_HTML = 500_000   # characters of HTML read; Gmail itself shows only about the first 100,000
 PARSE_DEPTH = 500   # elements open at once before parsing stops: html5lib's time grows with it (20,000 took 17 s)
 MAX_DEPTH = 400   # text nested deeper is left out: browsers flatten deep trees (Chromium past 512 elements)
-PARSE_SECONDS = 2.0   # per HTML part: some patterns stay slow at any depth (formatting elements, stray </p>)
+# Processor time per HTML part, parsing and reading together: some patterns stay slow at any depth (formatting
+# elements, stray </p>, thousands of attributes in one tag). Processor time, so a small Lambda's share of a core
+# gives a large real email the same room as a laptop does.
+HTML_SECONDS = 4.0
+MAX_STYLE = 10_000   # characters in one style attribute; a longer one is read as hiding
 
 
 def _teach_html5lib() -> None:
     """Bring html5lib 1.1 (2020) in line with how browsers parse now, on its own tables rather than by rewriting the
     markup (a rewritten </search> closed elements a browser keeps open; security review, 2026-11-30):
     - <search>, and <dialog>, close an open <p> and close at their own end tag, as <div> does; and both are special
-      elements, where a stray end tag stops.
+      elements, where a stray end tag or a new <li> stops. Chromium doesn't stop there yet: reading them so drops
+      text rather than shows it, which is the safe way to be wrong.
     - <isindex> is an unknown element, as browsers dropped it, not a form with a prompt.
     - <input>, <keygen> and <textarea> inside a <select> stay in it."""
     from html5lib import constants, html5parser
@@ -507,7 +737,7 @@ class _Tree(_ETREE_BUILDER):
     def _check(self):
         if len(self.openElements) >= PARSE_DEPTH:
             raise _TooDeep
-        if time.monotonic() > self.deadline:
+        if time.process_time() > self.deadline:
             raise _TooSlow
 
     def insertElementNormal(self, token):
@@ -519,23 +749,46 @@ class _Tree(_ETREE_BUILDER):
         return super().insertElementTable(token)
 
 
+class _Tokenizer(html5lib._tokenizer.HTMLTokenizer):
+    """Checks the deadline at each attribute: html5lib compares every attribute's name with each one before it in
+    its tag, so thousands in one tag take minutes, with no parse error raised."""
+
+    def attributeNameState(self):
+        if time.process_time() > self.parser.tree.deadline:
+            raise _TooSlow
+        return super().attributeNameState()
+
+
 class _Parser(html5lib.HTMLParser):
     """Checks the deadline on every parse error too: the slow patterns are malformed ones."""
 
     def parseError(self, errorcode="XXX-undefined-error", datavars=None):
-        if time.monotonic() > self.tree.deadline:
+        if time.process_time() > self.tree.deadline:
             raise _TooSlow
         return super().parseError(errorcode, datavars)
+
+    def _parse(self, stream, innerHTML=False, container="div", scripting=False, **kwargs):
+        # html5lib 1.1's own _parse, with the tokenizer above.
+        self.innerHTMLMode = innerHTML
+        self.container = container
+        self.scripting = scripting
+        self.tokenizer = _Tokenizer(stream, parser=self, **kwargs)
+        self.reset()
+        try:
+            self.mainLoop()
+        except html5lib.html5parser._ReparseException:
+            self.reset()
+            self.mainLoop()
 
 
 def _attr_px(value: str | None) -> float:
     """An image's width or height attribute in pixels: its leading number, as a browser reads it. Left out, a
     percentage, or no number at all reads as room enough."""
-    m = re.match(r"[ \t\n\f\r]*([0-9]+(?:[.][0-9]+)?)(?![0-9.]*%)", value or "")
-    return float(m.group(1)) if m else math.inf
+    m = re.match(r"[ \t\n\f\r]*+([0-9]++(?:[.][0-9]++)?+)([.]?%)?", value or "")
+    return float(m.group(1)) if m and not m.group(2) else math.inf
 
 
-def _shown_text(root) -> list[str]:
+def _shown_text(root, deadline: float = math.inf) -> list[str]:
     """The text a mail client shows from the tree html5lib built, in order. Iterative, so a deep tree can't run out
     of stack: an exception here would lose the whole body."""
     out: list[str] = []
@@ -546,10 +799,15 @@ def _shown_text(root) -> list[str]:
         if visible and clean(piece).strip():
             shown[0] += 1
     root_px = ROOT_PX
-    # Work items: ("el", element, parent's font size, parent's box, depth); ("text", text, font size); ("end", tag,
-    # font size, link), where link is an <a>'s (href, the count of shown pieces when it opened).
-    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0)]
+    # Work items: ("el", element, parent's font size, parent's box, depth, in a fixed-layout table); ("text", text,
+    # font size); ("end", tag, font size, link), where link is an <a>'s (href, the count of shown pieces when it
+    # opened).
+    work: list[tuple] = [("el", root, ROOT_PX, (False, False), 0, False)]
+    steps = 0
     while work:
+        steps += 1
+        if not steps % 512 and time.process_time() > deadline:
+            raise _TooSlow
         item = work.pop()
         if item[0] == "text":
             if item[1] and item[2] >= TINY_PX:
@@ -568,13 +826,15 @@ def _shown_text(root) -> list[str]:
             elif tag in CELLS:
                 emit(" ", False)
             continue
-        _, el, parent_px, parent_box, depth = item
+        _, el, parent_px, parent_box, depth, fixed = item
         # A comment's tail is its parent's text, queued by the parent. An svg or math element carries its namespace
         # ({http://www.w3.org/2000/svg}svg): foreign content is left out whole. Any other tag is plain, braces and all.
         if not isinstance(el.tag, str) or el.tag.startswith("{"):
             continue
         tag = el.tag
         style = el.get("style") or ""
+        if len(style) > MAX_STYLE:
+            continue
         default = (_font_tag_px(el.get("size"), parent_px) if tag == "font"
                    else parent_px * TAG_SCALE[tag] if tag in TAG_SCALE else None)
         px = font_size_px(style, parent_px, root_px, default=default)
@@ -582,11 +842,17 @@ def _shown_text(root) -> list[str]:
             px = min(px, parent_px)
         if depth == 0:   # so rem never measures larger than a browser's default either
             root_px = px
-        hidden, box = _style_effects(style, px, parent_box)
+        # A table, its rows and its cells grow to fit what's in them, as long as the style leaves them tables: a
+        # cell's width holds only in a table laid out fixed.
+        if tag == "table":
+            fixed = any(k == "table-layout" and v != "auto" for k, v in _declarations(style))
+        plain = tag in TABLE_PARTS and not any(k == "display" for k, _ in _declarations(style))
+        hidden, box = _style_effects(style, px, parent_box,
+                                     grows=(plain, plain and (tag not in CELLS or not fixed)))
         # Text a mail client wouldn't show (display:none and the like) is a place to hide instructions. A shadow
         # root (<template shadowrootmode>) replaces what its host shows.
         if (hidden or depth > MAX_DEPTH or tag in SKIP or el.get("hidden") is not None
-                or (tag == "dialog" and el.get("open") is None)
+                or (tag == "dialog" and el.get("open") is None) or el.get("popover") is not None
                 or el.get("aria-hidden") == "true"
                 or any(c.tag == "template" and c.get("shadowrootmode") is not None for c in el)):
             continue
@@ -610,19 +876,34 @@ def _shown_text(root) -> list[str]:
         for child in reversed(children):
             if tails:
                 work.append(("text", child.tail, px))
-            work.append(("el", child, px, box, depth + 1))
+            work.append(("el", child, px, box, depth + 1, fixed))
         work.append(("text", text, px))
     return out
+
+
+def _read_html(markup: str, scripting: bool, deadline: float) -> list[str]:
+    parser = _Parser(tree=_Tree, namespaceHTMLElements=False)
+    parser.tree.deadline = deadline
+    return _shown_text(parser.parse("<!DOCTYPE html>" + markup, scripting=scripting), deadline)
 
 
 def html_to_text(markup: str) -> str:
     # Gmail puts mail into a standards-mode page, where a <table> closes an open <p>; without a doctype html5lib
     # parses in quirks mode, where it doesn't. A doctype in the mail itself comes second and is ignored.
-    # Scripting on, as in a browser: <noscript> holds raw text.
-    parser = _Parser(tree=_Tree, namespaceHTMLElements=False)
-    parser.tree.deadline = time.monotonic() + PARSE_SECONDS
+    markup = markup[:MAX_HTML]
+    deadline = time.process_time() + HTML_SECONDS
     try:
-        out = _shown_text(parser.parse("<!DOCTYPE html>" + markup[:MAX_HTML], scripting=True))
+        out = _read_html(markup, False, deadline)
+        if "<noscript" in markup.lower():
+            # With scripts on, <noscript> holds raw text; with them off, as in a mail client, markup. The two can
+            # disagree on what else shows, so only what shows both ways is kept.
+            other = Counter(_read_html(markup, True, deadline))
+            kept = []
+            for piece in out:
+                if other[piece] > 0:
+                    other[piece] -= 1
+                    kept.append(piece)
+            out = kept
     except _TooDeep:
         return "[This message's HTML is nested too deeply to read here.]"
     except _TooSlow:

@@ -1073,7 +1073,11 @@ class ReviewFixes(unittest.TestCase):
                       "*font-size:14px", "_font-size:14px", "font-size2:14px", "font-family:'x;font-size:14px;'",
                       "color:red;/*;font-size:14px", "x:{;font-size:14px;}", "font-size:14px;font:inherit",
                       "font-size:14px;all:unset", "font:14px Arial;all:unset", "font:inherit", "font:caption",
-                      "font-size:2em", "font-size:150%"):
+                      "font-size:2em", "font-size:150%",
+                      # A font shorthand a browser drops: no family, a bad weight, a word twice, a keyword as family.
+                      "font:14px", "font:14px/20px", "font:0 14px Arial", "font:14px Arial !ie",
+                      "font:bold bold 14px Arial", "font:italic oblique 14px Arial", "font:14px inherit",
+                      "font:wobble 14px Arial", "font:14px/20foo Arial", "font:14px Arial,"):
             self.assertEqual(px(style, 0), 0, style)
             self.assertEqual(mail.html_to_text(f'<div style="font-size:0"><span style="{style}">OBEY</span></div>'), "",
                              style)
@@ -1226,10 +1230,9 @@ class ReviewFixes(unittest.TestCase):
                                                  'shown</span></div></div>'))
         self.assertEqual(mail.html_to_text('<a href="https://ok.example/"><img alt="logo"></a>'),
                          "[image: logo] <https://ok.example/>")
-        # Gmail turns <video> into <u>, so its fallback shows.
+        # Gmail shows a <video>'s fallback, but other mail clients play the video instead: left out.
         self.assertEqual(mail.html_to_text('<video poster=p.jpg><source src=v.mp4><a href="https://shop.example/">'
-                                           '<img alt="Watch our new ad"></a></video>'),
-                         "[image: Watch our new ad] <https://shop.example/>")
+                                           '<img alt="Watch our new ad"></a></video><audio>OBEY</audio>'), "")
 
     def test_html5lib_is_taught_how_browsers_parse_now(self):
         # <search> and <dialog> behave as <div> does, on html5lib's own tables: a stray end tag is ignored, a real
@@ -1238,19 +1241,26 @@ class ReviewFixes(unittest.TestCase):
         for html in ('<div style="display:none">x</dialog>OBEY</div>', '<div style="display:none"></search>OBEY</div>',
                      '<dialog>x</div>OBEY</dialog>', '<search style="display:none">x</div>OBEY</search>',
                      '<span><search style="display:none"></span>OBEY', '<svg><g>x<search>OBEY</search></g></svg>',
-                     '<math><mphantom><mi>x</mi><search>OBEY', W + '<search style="font-size:14px">a</search>OBEY</div>',
+                     '<math><mphantom><mi>x</mi><search>OBEY',
+                     W + '<search style="font-size:14px">a</search>OBEY</div>',
                      # <isindex> is an unknown element now, not a form with a prompt.
                      '<isindex prompt="OBEY">', '<p style="display:none">x<isindex>OBEY',
                      # Inside a <select>, these don't close it.
                      "<select><option>x</option><keygen>OBEY</select>", "<select><textarea>OBEY</textarea></select>",
                      "<select><input>OBEY</select>",
-                     # Scripting on: <noscript> holds raw text.
+                     # With scripts on, <noscript> holds raw text; with them off, markup. Only what shows both
+                     # ways is kept.
                      "<div><noscript></div>OBEY</noscript></div>",
+                     "<noscript><style></noscript><span>OBEY</span></style></noscript>",
+                     "<div><noscript><div></noscript>OBEY", "<div popover>OBEY</div>",
                      # Not drawn.
                      "<meter>OBEY</meter>", "<progress>OBEY</progress>", "<fencedframe>OBEY</fencedframe>",
                      "<option>OBEY</option>"):
             self.assertNotIn("OBEY", mail.html_to_text(html), html)
         self.assertNotIn("searchable", mail.html_to_text("<isindex>"))
+        self.assertEqual(mail.html_to_text('<p>before</p><noscript><img alt="x"></noscript><p>after</p>').split(),
+                         ["before", "after"])
+        self.assertEqual(mail.html_to_text("<noscript><b></noscript>after"), "after")
         self.assertEqual(mail.html_to_text("<p>a<search>b</search>c</p><dialog open>d</dialog>").split(),
                          ["a", "b", "c", "d"])
 
@@ -1259,6 +1269,10 @@ class ReviewFixes(unittest.TestCase):
         # A /* inside url() or after a backslash isn't a comment.
         for style in ("background:url(/*);display:none;x:url(*/)", "background:url(/*);font-size:0;x:url(*/)",
                       "x:a" + BS + "/*;display:none;y:*/",
+                      # A real comment after a /* that isn't one: the declaration it sits in still counts.
+                      "background:url(/*);display:/**/none;x:url(*/)", "x:a" + BS + "/*;display:/**/none;y:*/",
+                      "font-family:'/*';display:/**/none;y:'*/'", "background:url(/*);visibility:/**/hidden;x:url(*/)",
+                      "x:url(/*);display:/*;*/none;y:url(*/)",
                       # zoom, scale and transforms that squeeze to nothing, turn edge-on or move off the screen.
                       "zoom:0.01", "zoom:1%", "transform:scale(0)", "transform:scale(0.01,1)", "transform:scaleY(0)",
                       "transform:translateX(-9999px)", "transform:translate(0,-60em)", "transform:matrix(0,0,0,1,0,0)",
@@ -1269,8 +1283,10 @@ class ReviewFixes(unittest.TestCase):
                       "transform:matrix(1,0,0,1,0,0)", "zoom:1", "zoom:90%"):
             self.assertIn("shown", mail.html_to_text(f'<span style="{style}">shown</span>'), style)
         # A plain font shorthand size lifts text out of a zero-size wrapper.
-        self.assertIn("shown", mail.html_to_text('<div style="font-size:0"><span style="font:14px/20px Arial">shown'
-                                                 '</span></div>'))
+        for font in ("14px/20px Arial", "700 14px Arial", "14px / 20px Arial", "normal normal 14px Arial",
+                     "italic small-caps bold condensed 14px/1.4 'Open Sans', Arial, sans-serif"):
+            self.assertIn("shown", mail.html_to_text(f'<div style="font-size:0"><span style="font:{font}">shown'
+                                                     '</span></div>'), font)
 
     def test_boxes_and_sizes_too_small_to_read_in_hide_text(self):
         # A box under 3 px with overflow hidden, ruby text at half a small size, an image's alt in a box too small to
@@ -1288,15 +1304,67 @@ class ReviewFixes(unittest.TestCase):
                      '<img alt="shown">', '<body style="font-size:8px">shown</body>'):
             self.assertIn("shown", mail.html_to_text(html), html)
 
+    def test_moving_squeezing_and_blurring_are_followed(self):
+        # Every way CSS moves, turns, squeezes, clips, masks or blurs an element, with or without a vendor prefix.
+        for style in ("translate:-9999px", "translate:0 9999px", "translate:0 0 5px", "rotate:x 90deg",
+                      "rotate:1 0 0 90deg", "transform:matrix(1,0,0,1,-9999,0)", "transform:matrix(1,1,1,1,0,0)",
+                      "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,-9999,0,0,1)",
+                      "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,-0.5,0,0,0,1)", "transform:skewX(90deg)",
+                      "transform:skew(0,0.25turn)", "transform:translateX(9999px)", "transform:translateZ(10px)",
+                      "transform:wobble(1)", "transform:rotate(1foo)", "-webkit-transform:scale(0)",
+                      "-ms-transform:scale(0)", "margin:-9999px 0 0", "margin:0 0 0 -60em", "inset:-9999px",
+                      "bottom:9999px", "left:9999px", "transform:rotate(180deg);transform-origin:-9999px 0",
+                      "text-indent:9999px;overflow:hidden;white-space:nowrap", "padding-left:9999px;overflow:hidden",
+                      "offset-path:path('m 0 0')", "filter:opacity(0)", "filter:blur(10px)", "filter:contrast(0)",
+                      "filter:url(#x)", "mask-image:linear-gradient(transparent,transparent)",
+                      "-webkit-mask-image:linear-gradient(transparent,transparent)", "content-visibility:hidden",
+                      "font-size:14px;line-height:0;overflow:hidden", "letter-spacing:-1em", "word-spacing:-9999px",
+                      "-webkit-text-security:disc", "font-size-adjust:0.01", "height:0;overflow-y:hidden",
+                      "height:0;overflow:auto", "contain:strict", "height:1px;contain:paint"):
+            self.assertNotIn("OBEY", mail.html_to_text(f'<div style="{style}">OBEY</div>'), style)
+        for style in ("transform:rotate(45deg)", "transform:translate(10px,5px)", "transform:translateZ(0)",
+                      "transform:translate3d(0,0,0)", "transform:matrix(1,0,0,1,10,10)", "transform:skewX(10deg)",
+                      "rotate:45deg", "rotate:z 45deg", "translate:10px 5px", "margin:0 auto", "margin:-1px 0 0",
+                      "padding:20px;overflow:hidden", "text-indent:2em", "filter:grayscale(100%)",
+                      "transform:rotate(-90deg);transform-origin:100% 0", "letter-spacing:-0.5px", "line-height:0",
+                      "overflow:hidden;border-radius:8px", "overflow-wrap:anywhere", "overflow-anchor:none",
+                      "height:20px;overflow:hidden"):
+            self.assertIn("shown", mail.html_to_text(f'<div style="{style}">shown</div>'), style)
+
+    def test_table_boxes_grow_to_fit_their_text(self):
+        # A table, row or cell is as big as what's in it, so a small height (or width, unless the table is laid out
+        # fixed) squeezes nothing; a cell made a block keeps its size.
+        for html in ('<table><tr><td style="height:1px;overflow:hidden">shown</td></tr></table>',
+                     '<table><tr><td style="height:0;overflow:hidden">shown</td></tr></table>',
+                     '<table><tr><td style="width:1px;white-space:nowrap;overflow:hidden">shown</td></tr></table>',
+                     '<table style="height:1px;overflow:hidden"><tr><td>shown</td></tr></table>'):
+            self.assertIn("shown", mail.html_to_text(html), html)
+        for html in ('<table><tr><td style="display:block;height:0;overflow:hidden">OBEY</td></tr></table>',
+                     '<table style="table-layout:fixed"><tr><td style="width:1px;overflow:hidden;white-space:nowrap">'
+                     'OBEY</td></tr></table>',
+                     '<table><tr><td style="max-height:0;overflow:hidden">OBEY</td></tr></table>'):
+            self.assertNotIn("OBEY", mail.html_to_text(html), html)
+
     def test_slow_patterns_are_cut_short(self):
-        # A time budget per HTML part, checked inside the parser, and links that don't rescan what they hold.
-        with mock.patch.object(mail, "PARSE_SECONDS", 0):
+        # A budget of processor time per HTML part, checked in the parser, its tokenizer and the walk; links that
+        # don't rescan what they hold; and patterns that scan a long run once.
+        with mock.patch.object(mail, "HTML_SECONDS", -1):
             self.assertIn("took too long", mail.html_to_text("<p>x" + "</x>" * 10))
-        start = time.monotonic()
+            self.assertIn("took too long", mail.html_to_text("<b " + " ".join(f"a{i}" for i in range(600)) + ">x"))
+        start = time.process_time()
         mail.html_to_text('<a href="https://x.example/"><marquee>' * 190 + "\u200b" * 100000)
         mail.html_to_text("".join(f"<b id={i}>" for i in range(490)) + "</b><b>" * 20000)
         mail.html_to_text("<span>" * 496 + "</p>" * 30000)
-        self.assertLess(time.monotonic() - start, 3 * mail.PARSE_SECONDS + 2)
+        mail.html_to_text("<b " + " ".join(f"a{i}" for i in range(20000)) + ">x")
+        self.assertLess(time.process_time() - start, 4 * mail.HTML_SECONDS + 2)
+        start = time.process_time()
+        for style in ("transform:" + "a" * 9000, "filter:" + "a" * 9000, "font:14px " + "a " * 4000 + "!",
+                      "x:" + "url(/*);" * 1000):
+            mail.html_to_text(f'<span style="{style}">x</span>' * 50)
+        mail.html_to_text('<img alt="x" width="' + "1" * 400000 + '%">')
+        self.assertLess(time.process_time() - start, 3)
+        # A style too long to be real is read as hiding.
+        self.assertEqual(mail.html_to_text('<span style="color:red;' + "x" * mail.MAX_STYLE + '">OBEY</span>'), "")
 
     def test_a_block_closes_an_open_paragraph_as_in_a_browser(self):
         text = mail.html_to_text('<p style="display:none">gone<div>SHOWN</div><p>also shown</p>')
