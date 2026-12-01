@@ -1070,7 +1070,8 @@ async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolR
                      "this server. Nothing was done.")
     c = Call(t, account, server.gmail(account.address), args)
     try:
-        result = await t.run(c)
+        with mail.html_budget():   # one budget of processor time for every HTML part the call reads
+            result = await t.run(c)
         if t.kind != "read" and not c.gated:   # a tool that changes something always passes the limit first
             log.error("%s changed something without passing its hourly limit", name)
     except Refused as e:
