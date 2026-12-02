@@ -30,19 +30,43 @@ test:
     paths: [build/lambda.zip, build/deploy-wheels/]
     expire_in: 2 weeks
 
-deploy:
+# What runs where the key is: boto3 from the test job's wheels, and the key file as boto3's credentials file.
+.on-the-deploy-runner:
   stage: deploy
   tags: [gmail-mcp-deploy]
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PROJECT_PATH == "sstangle73/gmail-mcp"
   needs: [test]                # and its zip and wheels
   interruptible: false
   resource_group: lambda
   variables:
     AWS_DEFAULT_REGION: us-east-1
     AWS_CONFIG_FILE: /dev/null
-  script:
+  before_script:
     - python -m pip install --quiet --no-index --find-links build/deploy-wheels boto3
     # The key file is an AWS credentials file ([default]): boto3 reads it, and nothing here prints it.
     - export AWS_SHARED_CREDENTIALS_FILE="$DEPLOY_KEYS_DIR/aws-gmail-mcp-deploy"
+
+deploy:
+  extends: .on-the-deploy-runner
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PROJECT_PATH == "sstangle73/gmail-mcp"
+  script:
     - python deploy.py --apply --zip build/lambda.zip --accounts-file "$DEPLOY_KEYS_DIR/accounts.json"
+
+# The kill switch, by hand (2026-12-02): turn-off refuses every request (HTTP 429), turn-on undoes it. Play either in
+# main's latest pipeline, or in a new one (Build, Pipelines, Run pipeline, on main). A deploy leaves it as it is.
+.kill-switch:
+  extends: .on-the-deploy-runner
+  rules:
+    - if: ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web") && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PROJECT_PATH == "sstangle73/gmail-mcp"
+      when: manual
+      allow_failure: true
+
+turn-off:
+  extends: .kill-switch
+  script:
+    - python deploy.py --apply --off
+
+turn-on:
+  extends: .kill-switch
+  script:
+    - python deploy.py --apply --on
