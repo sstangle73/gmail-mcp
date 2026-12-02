@@ -74,7 +74,7 @@ You need Python 3.14, an AWS account with a key that can deploy (see step 6), an
 | To | Do |
 |---|---|
 | Turn off one mailbox | set its `level` to `off` in `accounts.json`, then `deploy.py --apply` |
-| Turn everything off | `deploy.py --apply --off` (every request gets HTTP 429); `--on` undoes it |
+| Turn everything off | `deploy.py --apply --off` (every request gets HTTP 429); `--on` undoes it. The maintainer's copy also has them as manual CI jobs, `turn-off` and `turn-on`, in any pipeline on `main` |
 | Sign every client out | `deploy.py --apply --rotate-signing-key`, or a new password with `setup_signin.py` and `--signin-file`. Claude's open drafts then become yours: they can't be changed or sent from here any more |
 | Cut off Google | revoke the app at myaccount.google.com/permissions, or in the Workspace admin console; the refresh token stops at once |
 
