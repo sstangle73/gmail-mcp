@@ -63,7 +63,7 @@ You need Python 3.14, an AWS account with a key that can deploy (see step 6), an
 3. **List your mailboxes.** Copy `accounts.example.json` to `accounts.json` and list them, with their levels and limits (`accounts.py` describes every field). `accounts.json` stays out of git.
 4. **Sign in to Google** for each mailbox: `python google_login.py --account you@example.com --client-json client_secret_....json`. It opens the consent page, checks the token belongs to that address, and writes `data/google-you-example-com.env`.
 5. **Set up the connector's own sign-in:** `python setup_signin.py`. It makes a password and an authenticator secret for an app such as Aegis or a password manager, checks a code, and writes `data/signin.env`.
-6. **Deploy:** `python deploy.py --apply --signin-file data/signin.env --google-file you@example.com=data/google-you-example-com.env` (one `--google-file` per mailbox). Without `--apply` it only shows what it would do. It uses boto3's usual credentials (`AWS_PROFILE`, or `--profile`) and your configured region, else `us-east-1`. `aws/deploy-policy.json` is the most the deploying key needs, except that making the function's role needs IAM rights once: `deploy.py --apply --only-role`. It makes a Lambda function with a Function URL, a DynamoDB table, SSM SecureStrings for the secrets and a log group, all named `gmail-mcp` (`--name` changes that).
+6. **Deploy:** `python deploy.py --apply --signin-file data/signin.env --google-file you@example.com=data/google-you-example-com.env` (one `--google-file` per mailbox). Without `--apply` it only shows what it would do. It uses boto3's usual credentials (`AWS_PROFILE`, or `--profile`) and your configured region, else `us-east-1`. `aws/deploy-policy.json` is the most the deploying key needs, except that making the function's role needs IAM rights once: `deploy.py --apply --only-role`. It makes a Lambda function with a Function URL, a DynamoDB table, SSM SecureStrings for the secrets and a log group, all named `gmail-mcp` (`--name` changes that), and ends by waiting up to a minute for the function's `/healthz`. From CI, `--build-only` builds the zip into `build/lambda.zip` with no AWS credentials and `--apply --zip build/lambda.zip` deploys it, so a deploy job needn't install anything where its key is; this project's [.gitlab-ci.yml](.gitlab-ci.yml) does that for the maintainer's copy.
 7. **Delete the secrets on disk.** Delete the `data/` files and the client JSON.
 8. **Connect claude.ai.** `python deploy.py --url` prints the connector URL. Add it in claude.ai as a custom connector, and sign in with the password and authenticator code. Set every organise, draft and send tool to **Needs approval**.
 
@@ -87,7 +87,7 @@ You need Python 3.14, an AWS account with a key that can deploy (see step 6), an
 
 ## Tests
 
-`.venv/Scripts/python -m pytest -q tests` runs every tool and guard against a fake Gmail API and token endpoint.
+`.venv/Scripts/python -m pytest -q tests` runs every tool and guard against a fake Gmail API and token endpoint. GitLab CI runs them on every merge request, and a merge to `main` deploys the maintainer's copy.
 
 ## Security
 

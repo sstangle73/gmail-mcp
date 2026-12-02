@@ -1,13 +1,16 @@
 import asyncio
 import base64
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import secrets
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1597,6 +1600,55 @@ class Scripts(unittest.TestCase):
         self.assertIn("table/gmail-mcp-state", role)
         self.assertNotIn("DeleteItem", role)
         self.assertNotIn("Scan", role)
+
+    def test_a_prebuilt_zip_must_hold_the_server(self):
+        import deploy
+        import zipfile
+        d = Path(tempfile.mkdtemp())
+
+        def zip_of(names):
+            path = d / f"{len(names)}.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                for n in names:
+                    z.writestr(n, "# " + n)
+            return path
+        whole = zip_of([*deploy.CODE, "mcp/__init__.py"])
+        data, sha = deploy.prebuilt(whole)
+        self.assertEqual(data, whole.read_bytes())
+        self.assertEqual(sha, base64.b64encode(hashlib.sha256(data).digest()).decode())
+        with self.assertRaises(SystemExit) as stop:
+            deploy.prebuilt(zip_of(["server.py", "mcp/__init__.py"]))
+        self.assertIn("lacks", str(stop.exception))
+        (d / "not.zip").write_bytes(b"not a zip")
+        with self.assertRaises(SystemExit):
+            deploy.prebuilt(d / "not.zip")
+
+    def test_build_only_needs_no_aws(self):
+        import deploy
+        d = Path(tempfile.mkdtemp())
+        (d / "build").mkdir()
+        with mock.patch.object(deploy, "ROOT", d), mock.patch.object(deploy, "build_zip", lambda: (b"zip", "sha")),                 mock.patch.object(deploy, "session", side_effect=AssertionError("asked AWS")),                 mock.patch.object(sys, "argv", ["deploy.py", "--build-only"]),                 contextlib.redirect_stdout(io.StringIO()):
+            deploy.main()
+        self.assertEqual((d / "build" / "lambda.zip").read_bytes(), b"zip")
+
+    def test_the_health_check_waits_for_ok(self):
+        import deploy
+        answers = [OSError("not yet"), types.SimpleNamespace(status=503, read=lambda n: b"no"),
+                   types.SimpleNamespace(status=200, read=lambda n: b"ok")]
+        seen = []
+
+        @contextlib.contextmanager
+        def urlopen(url, timeout):
+            seen.append(url)
+            a = answers.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            yield a
+        with mock.patch.object(deploy.urllib.request, "urlopen", urlopen), mock.patch.object(deploy.time, "sleep"):
+            self.assertTrue(deploy.healthy("https://x.lambda-url.us-east-1.on.aws/"))
+        self.assertEqual(seen, ["https://x.lambda-url.us-east-1.on.aws/healthz"] * 3)
+        with mock.patch.object(deploy.urllib.request, "urlopen", side_effect=OSError("down")),                 mock.patch.object(deploy.time, "sleep"), mock.patch.object(deploy.time, "monotonic", side_effect=[0, 61]):
+            self.assertFalse(deploy.healthy("https://x/"))
 
     def test_login_asks_for_gmail_modify_alone(self):
         import google_login

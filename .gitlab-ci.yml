@@ -1,0 +1,48 @@
+# The tests on every merge request and push to main. A push to main also deploys the maintainer's copy to AWS Lambda
+# (deploy, since 2026-12-02), on a runner that only that job reaches, which holds its AWS key and accounts.json as
+# files, never in the repository or CI variables. The test job builds the Lambda zip and fetches boto3 first, so
+# nothing installs or builds where the key is. A fork has no such runner, so the job is left out there.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+default:
+  image: public.ecr.aws/docker/library/python:3.14-slim   # Docker's official image, from ECR Public
+  interruptible: true
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_ROOT_USER_ACTION: ignore
+
+stages: [test, deploy]
+
+test:
+  stage: test
+  script:
+    - python -m pip install --quiet --no-deps -r requirements.txt
+    - python -m pip install --quiet boto3 pytest
+    - python -m pytest -q tests
+    - python deploy.py --build-only
+    - 'python -m pip download --quiet --only-binary=:all: --dest build/deploy-wheels boto3'
+  artifacts:
+    paths: [build/lambda.zip, build/deploy-wheels/]
+    expire_in: 2 weeks
+
+deploy:
+  stage: deploy
+  tags: [gmail-mcp-deploy]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PROJECT_PATH == "sstangle73/gmail-mcp"
+  needs: [test]                # and its zip and wheels
+  interruptible: false
+  resource_group: lambda
+  variables:
+    AWS_DEFAULT_REGION: us-east-1
+    AWS_CONFIG_FILE: /dev/null
+  script:
+    - python -m pip install --quiet --no-index --find-links build/deploy-wheels boto3
+    # The key file is an AWS credentials file ([default]): boto3 reads it, and nothing here prints it.
+    - export AWS_SHARED_CREDENTIALS_FILE="$DEPLOY_KEYS_DIR/aws-gmail-mcp-deploy"
+    - python deploy.py --apply --zip build/lambda.zip --accounts-file "$DEPLOY_KEYS_DIR/accounts.json"

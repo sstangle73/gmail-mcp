@@ -9,6 +9,9 @@
     python deploy.py --apply --only-role                 just the IAM role, for credentials allowed to manage IAM
     python deploy.py --apply --off                       the kill switch: every request is refused (HTTP 429)
     python deploy.py --apply --on                        and back on
+    python deploy.py --build-only                        just the zip, into build/lambda.zip (no AWS); then
+    python deploy.py --apply --zip build/lambda.zip      deploys that zip instead of building one (CI builds before the
+                                                         deploy job, so nothing installs where the deploy key is)
 
 Later:
     --google-file ADDRESS=FILE   a new Google sign-in for one mailbox (after google_login.py --account ADDRESS)
@@ -33,7 +36,7 @@ What it manages, all named after --name (default gmail-mcp):
   - Its Function URL (auth NONE: the server checks sign-in itself), the two public permissions a URL needs, and the
     PUBLIC_URL and ALLOWED_HOSTS that match it.
 Whoever can replace the function's code can use every mailbox's refresh token through it: treat the deploy key that
-way.
+way. An --apply that leaves the function on ends by waiting up to a minute for its /healthz to answer.
 """
 import argparse
 import base64
@@ -46,6 +49,7 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -145,6 +149,33 @@ def build_zip():
     return data, base64.b64encode(hashlib.sha256(data).digest()).decode()
 
 
+def prebuilt(path):
+    """A zip from --build-only, checked before anything is changed; its bytes and sha256 as Lambda gives it."""
+    try:
+        data = path.read_bytes()
+        names = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
+    except (OSError, zipfile.BadZipFile) as e:
+        sys.exit(f"--zip {path}: {e}")
+    if not set(CODE) <= names:
+        sys.exit(f"--zip {path} isn't deploy.py --build-only's: it lacks {', '.join(sorted(set(CODE) - names))}")
+    return data, base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def healthy(furl, wait_s=60):
+    """True once <furl>healthz answers ok; a new version can take a moment to answer."""
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            with urllib.request.urlopen(furl.rstrip("/") + "/healthz", timeout=15) as r:
+                if r.status == 200 and r.read(16) == b"ok":
+                    return True
+        except OSError:
+            pass
+        if time.monotonic() > end:
+            return False
+        time.sleep(5)
+
+
 def to_clipboard(text):
     for cmd in (["clip"], ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
@@ -237,6 +268,8 @@ def main():
     ap.add_argument("--rotate-signing-key", action="store_true", help="sign every client out")
     ap.add_argument("--url", action="store_true", help="only show the connector URL")
     ap.add_argument("--only-role", action="store_true", help="only create or update the IAM role")
+    ap.add_argument("--build-only", action="store_true", help="only build the zip, into build/lambda.zip (no AWS)")
+    ap.add_argument("--zip", type=Path, help="deploy this zip (from --build-only) instead of building one")
     switch = ap.add_mutually_exclusive_group()
     switch.add_argument("--off", action="store_true", help="refuse every request (reserved concurrency 0)")
     switch.add_argument("--on", action="store_true", help="undo --off")
@@ -249,6 +282,12 @@ def main():
     apply, name = args.apply, args.name
     do = "" if apply else "would "
     prefix, role, table = f"/{name}", f"{name}-lambda", f"{name}-state"
+    if args.build_only:
+        zip_bytes, sha = build_zip()
+        (ROOT / "build" / "lambda.zip").write_bytes(zip_bytes)
+        print(f"built build/lambda.zip: {len(zip_bytes) // 1024} KiB, sha256 {sha[:12]}...")
+        return
+    zipped = prebuilt(args.zip) if args.zip else None
 
     s = session(args)
     region = s.region_name
@@ -338,8 +377,9 @@ def main():
                 print(f"{path} is in SSM now: delete it")
 
     # 3. The code and the function.
-    zip_bytes, sha = build_zip()
-    print(f"built the zip: {len(zip_bytes) // 1024} KiB, sha256 {sha[:12]}...")
+    zip_bytes, sha = zipped or build_zip()
+    print(f"{'the zip ' + str(args.zip) if zipped else 'built the zip'}: {len(zip_bytes) // 1024} KiB, "
+          f"sha256 {sha[:12]}...")
     current = (function or {}).get("Environment", {}).get("Variables", {})
     variables = {"SSM_PREFIX": prefix, "STATE_TABLE": table, "ACCOUNTS": accounts_.compact(listed),
                  "PUBLIC_URL": furl.rstrip("/") if furl else "http://localhost:8000",
@@ -421,7 +461,10 @@ def main():
 
     if not apply:
         print("dry run: nothing changed. Run again with --apply.")
-    elif furl:
+        return
+    if furl and reserved != 0 and not healthy(furl):
+        sys.exit(f"deployed, but {furl}healthz didn't answer ok within a minute: see the function's logs")
+    if furl:
         print(f"done: the connector URL is {furl.rstrip('/')}/mcp, and Claude asks you to sign in.")
 
 
